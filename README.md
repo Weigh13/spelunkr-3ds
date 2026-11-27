@@ -5,9 +5,15 @@ A fan-made, unofficial New 3DS app for **[spelunkr.tv](https://spelunkr.tv)**, c
 **Not made by or affiliated with spelunkr.tv.** All channels and programming belong to spelunkr.tv. Watch it on the web at **https://spelunkr.tv**.
 
 ## Install
-1. A **New 3DS, New 3DS XL or New 2DS XL** with custom firmware and FBI.
-2. Download `spelunkr3ds.cia` from the latest [Release](../../releases).
-3. Install it with FBI. Updating: install the new `.cia` over the old one.
+You need a **New 3DS, New 3DS XL or New 2DS XL** with custom firmware and FBI.
+
+**Scan to install:** in FBI, choose **Remote Install → Scan QR Code** and point your 3DS camera at this code. It always installs the newest version.
+
+<p align="center"><img src="docs/qr.png" alt="QR code: scan with FBI to install SPELUNKR for 3DS" width="240"></p>
+
+**Or download it:** get `spelunkr3ds.cia` from the [latest release](../../releases/latest) and install it with FBI.
+
+**Updating:** scan the code again (or install the new `.cia`) over the old version. Your settings are kept.
 
 ## Controls
 D-pad or touch to browse the guide, **A** watch, **B** previous channel, **X** hide a channel, **Y** pause, **L/R** tabs, **SELECT** settings, **circle pad** zoom, **L+R+Y** lock the controls.
