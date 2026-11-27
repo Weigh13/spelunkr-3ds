@@ -1,0 +1,65 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write          # lets a version tag publish a Release
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install CIA tools (makerom, bannertool)
+        run: |
+          apt-get update && apt-get install -y --no-install-recommends unzip xz-utils curl ca-certificates git
+          curl -fsSL -o /tmp/mr.zip https://github.com/3DSGuy/Project_CTR/releases/download/makerom-v0.18.4/makerom-v0.18.4-ubuntu_x86_64.zip
+          unzip -o /tmp/mr.zip -d /usr/local/bin && chmod +x /usr/local/bin/makerom
+          curl -fsSL -o /tmp/bt.zip https://github.com/diasurgical/bannertool/releases/download/1.2.0/bannertool.zip
+          unzip -o -j /tmp/bt.zip linux-x86_64/bannertool -d /usr/local/bin && chmod +x /usr/local/bin/bannertool
+          dkp-pacman -S --noconfirm --needed 3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib || true
+
+      # Updates can be uploaded as one archive (spelunkr3ds.tar.xz): unpack it into
+      # the repo, commit, and build from the new files.
+      - name: Unpack an uploaded update archive
+        if: hashFiles('spelunkr3ds.tar.xz') != ''
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          tar -xJf spelunkr3ds.tar.xz
+          rm -f spelunkr3ds.tar.xz
+          git config user.name "spelunkr3ds-bot"
+          git config user.email "spelunkr3ds-bot@users.noreply.github.com"
+          git add -A
+          git commit -m "Unpack update" || true
+          git push
+
+      - name: Fetch third-party sources (QuickJS, FAAD2, minimp3, CA bundle)
+        working-directory: 3ds
+        run: sh scripts/fetch-deps.sh
+
+      - name: Build .3dsx and .cia
+        working-directory: 3ds
+        run: make && make cia
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spelunkr3ds
+          path: |
+            3ds/spelunkr3ds.cia
+            3ds/spelunkr3ds.3dsx
+
+      - name: Publish a Release (version tags only, e.g. v1.0.0)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            3ds/spelunkr3ds.cia
+            3ds/spelunkr3ds.3dsx
+          generate_release_notes: true
