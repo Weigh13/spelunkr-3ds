@@ -1,0 +1,27 @@
+# SPELUNKR for 3DS (unofficial)
+
+A fan-made, unofficial New 3DS app for **[spelunkr.tv](https://spelunkr.tv)**, cable TV built from the Internet Archive. Flip channels, browse the guide, read the chat, see reactions float by. Everything you watch is spelunkr.tv's live schedule, in sync with the website.
+
+**Not made by or affiliated with spelunkr.tv.** All channels and programming belong to spelunkr.tv. Watch it on the web at **https://spelunkr.tv**.
+
+## Install
+1. A **New 3DS, New 3DS XL or New 2DS XL** with custom firmware and FBI.
+2. Download `spelunkr3ds.cia` from the latest [Release](../../releases).
+3. Install it with FBI. Updating: install the new `.cia` over the old one.
+
+## Controls
+D-pad or touch to browse the guide, **A** watch, **B** previous channel, **X** hide a channel, **Y** pause, **L/R** tabs, **SELECT** settings, **circle pad** zoom, **L+R+Y** lock the controls.
+
+## Reporting problems
+Open an Issue with the newest file from `/3ds/spelunkr3ds/logs/` on your SD card, the channel number, and what you saw.
+
+## How it works
+- The schedule comes from spelunkr.tv's published timetable (`data.spelunkr.tv/timetable.json` and its per-channel day files), so the app always matches the site.
+- Videos stream directly from the Internet Archive and are decoded with the New 3DS hardware video decoder.
+- Requests identify themselves as `spelunkr-3ds/1.0` and back off when something fails.
+
+## Building
+GitHub Actions builds the `.cia` and `.3dsx` on every push (see `.github/workflows/build.yml`); pushing a `v*` tag publishes a Release. Locally: devkitPro (devkitARM, libctru, citro2d, citro3d, 3ds-curl, 3ds-mbedtls) plus makerom and bannertool, then `sh scripts/fetch-deps.sh && make cia` in `3ds/`.
+
+## License
+GPL-3.0 (see `LICENSE`). Third-party components and fonts are listed in `THIRD_PARTY.md`.
