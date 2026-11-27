@@ -1,5 +1,7 @@
 # SPELUNKR for 3DS (unofficial)
 
+[![Downloads](https://img.shields.io/github/downloads/Weigh13/spelunkr-3ds/total?label=downloads)](https://github.com/Weigh13/spelunkr-3ds/releases) [![Latest release](https://img.shields.io/github/v/release/Weigh13/spelunkr-3ds)](https://github.com/Weigh13/spelunkr-3ds/releases/latest)
+
 A fan-made, unofficial New 3DS app for **[spelunkr.tv](https://spelunkr.tv)**, cable TV built from the Internet Archive. Flip channels, browse the guide, read the chat, see reactions float by. Everything you watch is spelunkr.tv's live schedule, in sync with the website.
 
 **Not made by or affiliated with spelunkr.tv.** All channels and programming belong to spelunkr.tv. Watch it on the web at **https://spelunkr.tv**.
