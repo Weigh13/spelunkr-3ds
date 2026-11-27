@@ -20,6 +20,11 @@ You need a **New 3DS, New 3DS XL or New 2DS XL** with custom firmware and FBI.
 ## Controls
 D-pad or touch to browse the guide, **A** watch, **B** previous channel, **X** hide a channel, **Y** pause, **L/R** tabs, **SELECT** settings, **circle pad** zoom, **L+R+Y** lock the controls.
 
+## Support
+SPELUNKR for 3DS is free. If you enjoy it, you can support development on **[Patreon](https://www.patreon.com/cw/TheLogicalShaman)**.
+
+Every show on spelunkr.tv comes from the **[Internet Archive](https://archive.org)**, a non-profit library that keeps these tapes online for everyone. Please consider **[donating to them](https://archive.org/donate)** too.
+
 ## Reporting problems
 Open an Issue with the newest file from `/3ds/spelunkr3ds/logs/` on your SD card, the channel number, and what you saw.
 
