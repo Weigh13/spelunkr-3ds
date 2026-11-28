@@ -23,6 +23,15 @@ D-pad or touch to browse the guide, **A** watch, **B** previous channel, **X** h
 ## Support
 SPELUNKR for 3DS is free. If you enjoy it, you can support development on **[Patreon](https://www.patreon.com/cw/TheLogicalShaman)**.
 
+### Bitcoin
+Prefer Bitcoin? Scan the code with any Bitcoin wallet, or copy the address:
+
+<p><img src="docs/btc-qr.png" alt="Bitcoin donation QR code" width="180"></p>
+
+```
+bc1q9sn79g47dqwhwcr5sq68gps5d0hxyudelnv6g3
+```
+
 Every show on spelunkr.tv comes from the **[Internet Archive](https://archive.org)**, a non-profit library that keeps these tapes online for everyone. Please consider **[donating to them](https://archive.org/donate)** too.
 
 ## Reporting problems
