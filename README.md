@@ -8,6 +8,13 @@ A fan-made, unofficial New 3DS app for **[spelunkr.tv](https://spelunkr.tv)**, c
 
 <p align="center"><a href="https://www.youtube.com/@thelogicalshaman"><img src="docs/youtube-thumbnail.png" alt="SPELUNKR for 3DS: cable TV on your 3DS" width="640"></a></p>
 
+<p align="center">
+  <img src="docs/screenshots/guide.png" alt="Guide tab: the channel list under the show that is playing" width="260">
+  <img src="docs/screenshots/chat.png" alt="Chat tab: live chat and reactions under MST3K" width="260">
+  <img src="docs/screenshots/remote-dial.png" alt="Remote tab: the channel dial" width="260">
+</p>
+<p align="center"><em>Real screenshots from a New 3DS: the guide, live chat with reactions, and the channel dial.</em></p>
+
 ## Install
 You need a **New 3DS, New 3DS XL or New 2DS XL** with custom firmware and FBI.
 
