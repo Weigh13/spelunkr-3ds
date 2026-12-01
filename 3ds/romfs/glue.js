@@ -85,8 +85,13 @@ function stage(path, text) {
   if (/^timetable\/guide\//.test(path)) {
     var g = JSON.parse(text);
     if (g.engine > MAX_ENGINE) throw new Error('unsupported schedule engine in ' + path);
+    // spelunkr re-issues a day's guide during the day (new content hash, same day). Drop any
+    // other file for this day first: sorting by name compared the random hashes, so a new
+    // version could be the one thrown away, leaving the guide on an out-of-date schedule.
+    var day = path.slice(16, 26);                  // timetable/guide/YYYY-MM-DD-<hash>.json
+    Object.keys(guides).forEach(function (k) { if (k !== path && k.slice(16, 26) === day) delete guides[k]; });
     guides[path] = g;                              // keep today's and tomorrow's (both needed near midnight)
-    var keys = Object.keys(guides).sort();
+    var keys = Object.keys(guides).sort();         // (one file per day now, so this sorts by day)
     while (keys.length > 2) delete guides[keys.shift()];   // (older days dropped: memory)
     return true;
   }
