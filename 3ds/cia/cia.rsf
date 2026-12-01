@@ -173,6 +173,7 @@ AccessControlInfo:
    - $hostio0
    - $hostio1
    - ac:u
+   - am:net        # in-app updates: install the new .cia (AM_StartCiaInstall)
    - boss:U
    - cam:u
    - cecd:u
