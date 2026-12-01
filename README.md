@@ -8,12 +8,29 @@ A fan-made, unofficial New 3DS app for **[spelunkr.tv](https://spelunkr.tv)**, c
 
 <p align="center"><a href="https://www.youtube.com/@thelogicalshaman"><img src="docs/youtube-thumbnail.png" alt="SPELUNKR for 3DS: cable TV on your 3DS" width="640"></a></p>
 
-<p align="center">
-  <img src="docs/screenshots/guide.png" alt="Guide tab: the channel list under the show that is playing" width="260">
-  <img src="docs/screenshots/chat.png" alt="Chat tab: live chat and reactions under MST3K" width="260">
-  <img src="docs/screenshots/remote-dial.png" alt="Remote tab: the channel dial" width="260">
-</p>
-<p align="center"><em>Real screenshots from a New 3DS: the guide, live chat with reactions, and the channel dial.</em></p>
+<p align="center"><img src="docs/feature-tour.png" alt="SPELUNKR for 3DS: the guide, what's on now, chat and reactions, the remote with captions, and the channel dial" width="100%"></p>
+
+## What's new in v1.1
+- **Captions:** turn them on with the **CC** button on the remote (or Settings > SOUND > Captions). They show whenever a tape has a subtitle file on archive.org; the Stats tab tells you if this one does.
+- **Screenshots:** push the **C-stick**. Both screens are saved to `/3ds/spelunkr3ds/screenshots/`.
+- **In-app updates:** from now on, new versions install from **Settings > APP > Updates**.
+- **Faster channel changes:** tapes you've watched before start in about 3 seconds instead of 9, and flipping channels never freezes the screen.
+- **Smoother video** on 60 fps tapes and on tapes that used to stutter.
+- **Bulletins:** news-style crawls when Wi-Fi drops or comes back, and when spelunkr.tv adds a channel.
+- Tapes that have left archive.org now say so and wait for the next show, plus lots of smaller fixes.
+
+**Coming soon:** SPELUNKR for Nintendo Switch and PC.
+
+## Features
+- Every spelunkr.tv channel, live and in sync with the website
+- Guide with what's on now and next, and how many people are watching
+- NOW tab: the show, its year, time left and what's up next
+- Live chat (from Discord) and reactions that float over the picture
+- Remote with keypad, last channel and **Spelunk** (random channel), or an old-school rotary dial
+- Favorites, hidden channels, profiles and kid mode
+- Station breaks with bump cards and music, waiting music and TV static
+- Sleep timer, screen brightness, auto volume, optional VCR-style font
+- Captions, screenshots and in-app updates (new in v1.1)
 
 ## Install
 You need a **New 3DS, New 3DS XL or New 2DS XL** with custom firmware and FBI.
@@ -24,10 +41,10 @@ You need a **New 3DS, New 3DS XL or New 2DS XL** with custom firmware and FBI.
 
 **Or download it:** get `spelunkr3ds.cia` from the [latest release](../../releases/latest) and install it with FBI.
 
-**Updating:** scan the code again (or install the new `.cia`) over the old version. Your settings are kept.
+**Updating:** from v1.1 on, use **Settings > APP > Updates** inside the app. From v1.0, scan the code again (or install the new `.cia`) over the old version. Your settings are kept.
 
 ## Controls
-D-pad or touch to browse the guide, **A** watch, **B** previous channel, **X** hide a channel, **Y** pause, **L/R** tabs, **SELECT** settings, **circle pad** zoom, **L+R+Y** lock the controls.
+D-pad or touch to browse the guide, **A** watch, **B** previous channel, **X** hide a channel, **Y** pause, **L/R** tabs, **SELECT** settings, **circle pad** zoom, **L+R+Y** lock the controls, **C-stick** screenshot, **CC** on the remote tab for captions.
 
 ## Support
 SPELUNKR for 3DS is free. If you enjoy it, you can support development on **[Patreon](https://www.patreon.com/cw/TheLogicalShaman)**, and follow along on **[YouTube](https://www.youtube.com/@thelogicalshaman)**.
@@ -49,6 +66,7 @@ Open an Issue with the newest file from `/3ds/spelunkr3ds/logs/` on your SD card
 ## How it works
 - The schedule comes from spelunkr.tv's published timetable (`data.spelunkr.tv/timetable.json` and its per-channel day files), so the app always matches the site.
 - Videos stream directly from the Internet Archive and are decoded with the New 3DS hardware video decoder.
+- Captions come from the subtitle files archive.org keeps next to many tapes.
 - Requests identify themselves as `spelunkr-3ds/1.0` and back off when something fails.
 
 ## Building
