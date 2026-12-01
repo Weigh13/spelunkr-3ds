@@ -34,6 +34,9 @@ CFLAGS   += -Wno-unused-function -Wno-unused-variable -Wno-sign-compare
 # Build stamp shown in the app and the log, so it's always clear which build is running
 BUILD_ID := $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 CFLAGS   += -DBUILD_ID=\"$(BUILD_ID)\"
+# Release number (3ds/VERSION); a release is tagged v<this>.
+APP_VERSION := $(shell cat $(TOPDIR)/VERSION 2>/dev/null || echo dev)
+CFLAGS   += -DAPP_VERSION=\"$(APP_VERSION)\"
 ASFLAGS  := -g $(ARCH)
 LDFLAGS   = -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 LIBS     := -lcitro2d -lcitro3d -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lctru -lm
@@ -64,12 +67,16 @@ all: $(BUILD)
 $(BUILD):
 	@mkdir -p $@
 
-# A new version on every build (from the CI run number): the HOME Menu only
-# refreshes an installed app's banner and banner sound when the version changes.
-BUILD_NUM := $(or $(GITHUB_RUN_NUMBER),0)
-VER_MAJOR := 1
-VER_MINOR := $(shell echo $$(( ($(BUILD_NUM) / 16) % 64 )))
-VER_MICRO := $(shell echo $$(( $(BUILD_NUM) % 16 )))
+# The CIA's title version is 3ds/VERSION (X.Y.Z -> major X, minor Y, micro Z; micro
+# 0-15). It must never go down: the system installer won't put an older title version
+# over a newer one, so numbering test builds by CI run (1.5.5) blocked updating to a
+# release built in the public repo (v1.0.0 = 1.0.2). Bump VERSION to refresh the
+# HOME Menu banner of an installed build.
+VER_PARTS := $(shell echo "$(APP_VERSION)" | awk -F. '/^[0-9]+\.[0-9]+\.[0-9]+$$/ { print $$1, $$2, $$3; next } { print 0, 0, 0 }')
+VER_MAJOR := $(word 1,$(VER_PARTS))
+VER_MINOR := $(word 2,$(VER_PARTS))
+VER_MICRO := $(word 3,$(VER_PARTS))
+
 
 cia: all
 	bannertool makebanner -i cia/banner.png -a cia/audio.wav -o $(BUILD)/banner.bnr
