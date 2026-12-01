@@ -26,6 +26,7 @@ typedef struct {
     double seek_start;    // seconds into the tape when this program began
     char video_key[220];  // spelunkr.tv's id for the tape (reactions)
     double sched_ms;      // spelunkr schedule time (Unix ms) at start_pts
+    char tape_url[700];         // the tape's archive.org address (captions)
 } ProgramInfo;
 
 typedef struct {
@@ -52,6 +53,8 @@ void player_set_direct(const char* engine_js, const char* glue_js, const char* c
 void player_tune(const char* host, int port, const char* channel_id);   // companion server
 void player_tune_direct(const char* channel_id);                         // straight to Spelunkr + archive.org
 void player_stop(void);
+// Runs fn(arg) on the background writer thread (card writes). 0 if it can't (run it yourself).
+int player_run_later(void (*fn)(void*), void* arg);
 
 void player_update(void);              // once per frame
 

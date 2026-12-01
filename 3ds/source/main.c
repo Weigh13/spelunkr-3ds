@@ -20,9 +20,15 @@
 #include "core/log.h"
 #include "core/http.h"
 #include "core/muzak.h"
+#include "core/update.h"
+#include "screenshot.h"
+#include "core/captions.h"
 
 #ifndef BUILD_ID
 #define BUILD_ID "dev"
+#endif
+#ifndef APP_VERSION
+#define APP_VERSION "dev"     // from 3ds/VERSION (the Makefile stamps it)
 #endif
 #define CONFIG_DIR  "sdmc:/3ds/spelunkr3ds"
 #define CACHE_DIR   CONFIG_DIR "/cache"
@@ -83,6 +89,7 @@ static int   cfg_mzvol = 5;         // music volume 1-10
 static int   cfg_sfx = 1;           // button clicks, dial notches, channel-flip sound
 static int   cfg_reacts = 1;        // show reactions floating over the picture
 static int   cfg_vcrfont = 0;       // 1 = VCR-style fonts, 0 = the system font (the default)
+static int   cfg_captions = 0;      // captions from the tape's archive.org subtitle file (when it has one)
 static int   cfg_dialtip = 0;       // the dial's "how groups work" tip has been seen
 static char  cfg_favs[800] = ",";   // favorite channels ",id,id,"
 static int   cfg_remote = 0;        // REMOTE tab look: 0 remote control, 1 rotary dial
@@ -263,6 +270,7 @@ static void config_load(void) {
         else if (!strncmp(line, "sfx=", 4)) cfg_sfx = atoi(line + 4);
         else if (!strncmp(line, "reacts=", 7)) cfg_reacts = atoi(line + 7);
         else if (!strncmp(line, "vcrfont2=", 9)) cfg_vcrfont = atoi(line + 9);   // (new name: Classic became the default)
+        else if (!strncmp(line, "caps=", 5)) cfg_captions = atoi(line + 5);
         else if (!strncmp(line, "dialtip2=", 9)) cfg_dialtip = atoi(line + 9);   // (new name: show the fixed tip once more)
         else if (!strncmp(line, "autoscroll=", 11)) cfg_autoscroll = atoi(line + 11);
         else if (!strncmp(line, "stvol=", 6)) cfg_stvol = atoi(line + 6);
@@ -296,7 +304,7 @@ static void config_save(void) {
     FILE* f = fopen(CONFIG_PATH, "w");
     if (!f) return;
     fprintf(f, "server=%s:%d\nname=%s\nlast=%s\nmode=%s\nvolume=%.2f\navsync=%d\nbottom=%d\ntop=%d\nautovol=%d\nmuzak=%d\nstatic=%d\nstats=%d\nconns=%d\nkids=%d\nkidpin=%s\nkidlist=%s\nmzvol=%d\nstvol=%d\nfavs=%s\nremote=%d\ntips=%d\nbright=%d\nsfx=%d\nautoscroll=%d\n", cfg_host, cfg_port, cfg_name, cfg_last, cfg_mode == 1 ? "server" : "direct", cfg_volume, cfg_av_offset, cfg_bottom, cfg_top, cfg_autovol, cfg_muzak, cfg_static, cfg_stats, cfg_dual + 1, cfg_kids, cfg_kidpin, cfg_kidlist, cfg_mzvol, cfg_stvol, cfg_favs, cfg_remote, cfg_tips, cfg_bright, cfg_sfx, cfg_autoscroll);
-    fprintf(f, "prof_n=%d\nprof_cur=%d\nreacts=%d\ndialtip2=%d\nvcrfont2=%d\n", prof_n, prof_cur, cfg_reacts, cfg_dialtip, cfg_vcrfont);
+    fprintf(f, "prof_n=%d\nprof_cur=%d\nreacts=%d\ndialtip2=%d\nvcrfont2=%d\ncaps=%d\n", prof_n, prof_cur, cfg_reacts, cfg_dialtip, cfg_vcrfont, cfg_captions);
     for (int i = 0; i < prof_n; i++) fprintf(f, "prof%d=%d|%s|%s\n", i, profiles[i].kid, profiles[i].name, profiles[i].list);
     fclose(f);
 }
@@ -332,6 +340,12 @@ static int diag_home;                                    // launched holding L: 
 static volatile int react_reprime;
 static volatile int guide_focus = 0;  // row the user is looking at: the guide fills in around it first
 static char cur_tape_key[220];        // spelunkr key of the tape on screen (worker fetches its reactions)
+static char cur_tape_url[700];         // archive.org address of the tape on screen (captions)
+// Captions for the tape on screen: the worker fetches them, draw_top reads them (under cap_lock).
+static LightLock cap_lock;
+static Caps cap_set;
+static char cap_for[700];              // the tape cap_set belongs to
+static char cap_status[80];            // what was found for cap_for (Stats tab)
 static volatile int guide_dirty;      // guide changed: save a snapshot for an instant start next time
 static volatile int chat_open;        // CHAT tab visible: poll the tuned channel's room
 static volatile int chat_tuned = -1;  // channel the chat should follow
@@ -663,6 +677,164 @@ static void react_main(void* arg) {
 
 static void wifi_check(void);   // (defined with the music code; runs on this worker's loop)
 static void battery_check(void);
+// ---- Bulletin queue: short news crawls posted from any thread, shown one at a
+// time (each for its own time) when nothing more urgent is on the crawl.
+#define BQ_MAX 6
+typedef struct { char text[160]; u32 ms; } BqItem;
+static BqItem bq[BQ_MAX];
+static int bq_n;
+static char bq_text[160];
+static u64 bq_until;
+static LightLock bq_lock;
+static void bulletin_post(const char* text, u32 ms) {
+    LightLock_Lock(&bq_lock);
+    bool dup = !strcmp(bq_text, text) && osGetTime() < bq_until;
+    for (int i = 0; i < bq_n && !dup; i++) dup = !strcmp(bq[i].text, text);
+    if (!dup && bq_n < BQ_MAX) { snprintf(bq[bq_n].text, sizeof(bq[0].text), "%s", text); bq[bq_n].ms = ms; bq_n++; }
+    LightLock_Unlock(&bq_lock);
+    if (!dup) log_printf("bulletin: %s", text);
+}
+static bool bulletin_current(char* out, size_t n) {   // the queued bulletin to show now, if any
+    u64 now = osGetTime();
+    LightLock_Lock(&bq_lock);
+    if (now >= bq_until && bq_n) {
+        snprintf(bq_text, sizeof(bq_text), "%s", bq[0].text);
+        bq_until = now + bq[0].ms;
+        memmove(bq, bq + 1, sizeof(BqItem) * (size_t)(bq_n - 1));
+        bq_n--;
+    }
+    bool on = now < bq_until;
+    if (on) snprintf(out, n, "%s", bq_text);
+    LightLock_Unlock(&bq_lock);
+    return on;
+}
+
+// New channels: the lineup is compared with the channels seen before (a small file
+// on the card, written here on the worker thread). A new one gets a bulletin; the
+// very first run only records them.
+#define SEEN_PATH CONFIG_DIR "/channels-seen.txt"
+static void note_new_channels(void) {
+    static bool loaded, first_run;
+    static char seen[MAX_CHANNELS * 2][48];
+    static int seen_n;
+    if (!loaded) {
+        loaded = true;
+        FILE* f = fopen(SEEN_PATH, "r");
+        if (!f) first_run = true;
+        else {
+            char line[64];
+            while (seen_n < MAX_CHANNELS * 2 && fgets(line, sizeof(line), f)) {
+                line[strcspn(line, "\r\n")] = 0;
+                if (line[0]) snprintf(seen[seen_n++], sizeof(seen[0]), "%s", line);
+            }
+            fclose(f);
+        }
+    }
+    ChanLite fresh[MAX_CHANNELS];
+    int fn = 0;
+    LightLock_Lock(&dlock);
+    for (int i = 0; i < all_n && fn < MAX_CHANNELS; i++) {
+        bool known = false;
+        for (int k = 0; k < seen_n && !known; k++) known = !strcmp(seen[k], all_ch[i].id);
+        if (!known) fresh[fn++] = all_ch[i];
+    }
+    LightLock_Unlock(&dlock);
+    if (!fn) return;
+    for (int i = 0; i < fn; i++) {
+        if (seen_n < MAX_CHANNELS * 2) snprintf(seen[seen_n++], sizeof(seen[0]), "%s", fresh[i].id);
+        if (!first_run && channel_visible(fresh[i].id)) {
+            char m[160];
+            snprintf(m, sizeof(m), "NEW CHANNEL: CH %s %s has joined the lineup - tune in!", fresh[i].dial, fresh[i].name);
+            bulletin_post(m, 20000);
+        }
+    }
+    log_printf("channels: %d new%s", fn, first_run ? " (first run: noted, not announced)" : "");
+    first_run = false;
+    FILE* f = fopen(SEEN_PATH, "w");
+    if (f) { for (int k = 0; k < seen_n; k++) fprintf(f, "%s\n", seen[k]); fclose(f); }
+}
+
+// ---- In-app updates. Once per launch (after the first channel is playing, so it
+// never slows a tune) ask GitHub for the newest release. Installing runs here too,
+// on this thread, when the viewer asks for it in Settings > APP > Updates.
+enum { UPD_UNKNOWN, UPD_CURRENT, UPD_AVAILABLE, UPD_FAILED, UPD_INSTALLING, UPD_DONE, UPD_ERROR };
+static volatile int upd_state, upd_go, upd_recheck, upd_exit;
+static UpdRelease upd_rel;
+static volatile uint32_t upd_done;
+static const char* upd_err;
+static u64 upd_seen_at;                                 // when the update bulletin first showed
+static bool upd_is_cia(void) { return !envIsHomebrew(); }   // (the .3dsx can't install itself)
+// Captions: the item's file list from archive.org, the subtitle file that goes with
+// this video (if there is one), parsed into cap_set. 0 = done (found or not), -1 = network trouble.
+static int captions_fetch(Http* h, const char* url) {
+    char id[200], file[500];
+    if (caps_split_url(url, id, sizeof(id), file, sizeof(file))) return 0;   // not an archive.org tape
+    u64 t0 = osGetTime();
+    char murl[300];
+    snprintf(murl, sizeof(murl), "https://archive.org/metadata/%s/files", id);
+    char* body = NULL; size_t len = 0;
+    int st = http_get(h, murl, &body, &len, 4u << 20);
+    if (st != 200) { log_printf("captions: file list for %.60s: HTTP %d", id, st); return st < 0 ? -1 : 0; }
+    static char sub[500];
+    int found = body && caps_pick(body, file, sub, sizeof(sub));
+    free(body); body = NULL;
+    Caps c; memset(&c, 0, sizeof(c));
+    if (found) {
+        static char path[900], surl[1200];
+        caps_url_path(sub, path, sizeof(path));
+        snprintf(surl, sizeof(surl), "https://archive.org/download/%s/%s", id, path);
+        len = 0;
+        st = http_get(h, surl, &body, &len, 3u << 20);
+        if (st == 200 && body) caps_parse(body, len, &c);
+        free(body);
+        if (st != 200) { log_printf("captions: %.80s: HTTP %d", sub, st); if (st < 0) return -1; }
+    }
+    int asr = found && (strstr(sub, ".asr.") || strstr(sub, "autogenerated"));
+    LightLock_Lock(&cap_lock);
+    caps_free(&cap_set);
+    cap_set = c;
+    snprintf(cap_for, sizeof(cap_for), "%s", url);
+    if (!found) snprintf(cap_status, sizeof(cap_status), "none for this tape");
+    else if (!c.n) snprintf(cap_status, sizeof(cap_status), "file found but unreadable");
+    else snprintf(cap_status, sizeof(cap_status), "yes - %d lines (%s)", c.n, asr ? "speech-to-text" : "subtitle file");
+    LightLock_Unlock(&cap_lock);
+    if (!found) log_printf("captions: none for %.60s (%llu ms)", id, (unsigned long long)(osGetTime() - t0));
+    else log_printf("captions: %d lines from %.80s (%lu KB, %llu ms)", c.n, sub, (unsigned long)(len / 1024), (unsigned long long)(osGetTime() - t0));
+    return 0;
+}
+
+static void update_step(Http* h) {
+    static bool checked;
+    static u64 guide_at;
+    if (upd_recheck) { upd_recheck = 0; checked = false; upd_state = UPD_UNKNOWN; }
+    if (guide_loaded && !guide_at) guide_at = osGetTime();
+    if (!checked && guide_at && (player_state() == PLAYER_PLAYING || osGetTime() - guide_at > 60000)) {
+        checked = true;
+        if (upd_version_cmp(APP_VERSION, "0.0.0") == -2) { log_printf("update: version %s isn't a release number - no update check", APP_VERSION); return; }
+        char* body = NULL; size_t len = 0;
+        int st = http_get(h, UPD_REPO_API, &body, &len, 512u << 10);
+        UpdRelease r;
+        if (st == 200 && upd_parse_release(body, "spelunkr3ds.cia", &r)) {
+            int c = upd_version_cmp(r.tag, APP_VERSION);
+            upd_rel = r;
+            __sync_synchronize();                       // (the release details before the state the UI reads)
+            upd_state = c > 0 ? UPD_AVAILABLE : UPD_CURRENT;
+            log_printf("update: newest release %s (%lu bytes), this is v%s - %s", r.tag, (unsigned long)r.size, APP_VERSION, c > 0 ? "update available" : "up to date");
+        } else {
+            upd_state = UPD_FAILED;
+            log_printf("update: check failed (HTTP %d)", st);
+        }
+        free(body);
+    }
+    if (upd_go) {
+        upd_state = UPD_INSTALLING;                     // (before clearing upd_go: the progress screen waits on either)
+        upd_go = 0;
+        upd_err = upd_install(h, &upd_rel, &upd_done, &app_quit);
+        __sync_synchronize();
+        upd_state = upd_err ? UPD_ERROR : UPD_DONE;
+    }
+}
+
 static void direct_worker(void) {
     Http* h = http_new(CA_PATH);
     Engine* e = engine_create(js_engine_src, js_glue_src);
@@ -697,6 +869,7 @@ static void direct_worker(void) {
             }
         }
         battery_check();                             // (every 30 s, off the screen thread: it asks a system service)
+        update_step(h);                              // newest release on GitHub; installs when asked
         u64 now = osGetTime();
         bool did = false;
         // Read-only chat: latest messages of the tuned channel's Discord room.
@@ -789,6 +962,20 @@ static void direct_worker(void) {
         }
         // Guide failed (e.g. Wi-Fi still reconnecting after sleep): keep retrying by itself.
         if (!guide_loaded && guide_failed && now - last_lineup > 5000) want_guide = true;
+        // Captions for the tape on screen (Settings > SOUND > Captions): once per tape, after
+        // it's playing (so the downloads never slow a tune).
+        if (cfg_captions && !player_busy()) {
+            static char cap_tried[700];
+            static u64 cap_retry;
+            char tu[700];
+            LightLock_Lock(&dlock);
+            snprintf(tu, sizeof(tu), "%s", cur_tape_url);
+            LightLock_Unlock(&dlock);
+            if (tu[0] && strcmp(cap_tried, tu) && now >= cap_retry) {
+                snprintf(cap_tried, sizeof(cap_tried), "%s", tu);
+                if (captions_fetch(h, tu) < 0) { cap_tried[0] = 0; cap_retry = now + 30000; }   // network trouble: again in 30 s
+            }
+        }
         // Reactions for the tape on screen (one small file, refreshed every minute).
         {
             static u64 last_tape_rx;
@@ -867,6 +1054,7 @@ static void direct_worker(void) {
                 guide_loaded = guide_n > 0;
                 guide_failed = !guide_loaded;
                 LightLock_Unlock(&dlock);
+                note_new_channels();                     // (new on spelunkr since last time: a bulletin)
             } else if (!guide_loaded) guide_failed = true;
             did = true;
         }
@@ -1310,9 +1498,11 @@ static void vcr_text(float x, float y, float size, u32 align, const char* fmt, .
     rtext(x + 2, y + 2, size, C2D_Color32(0, 0, 0, 0xD0), align, 0, "%s", b);
     rtext(x, y, size, VCR_GREEN, align, 0, "%s", b);
 }
+static bool crawl_drawn;               // a bulletin crawl is on screen this frame (captions sit above it)
 // A news-bulletin crawl: red tag on the left, short text crawling right to left.
 static void bulletin(float y, const char* msg) {
     float tw = text_width(0.5f, msg), period = tw + 120;
+    crawl_drawn = true;
     float off = fmodf((osGetTime() % 600000) / 1000.0f * 55.0f, period);
     rect(0, y - 2, 400, 2, C2D_Color32(0xE8, 0xC4, 0x5A, 0xFF));
     rect(0, y, 400, 26, C2D_Color32(0x10, 0x18, 0x3A, 0xF0));
@@ -1337,10 +1527,59 @@ static void title_card(float cx, float y, const char* msg) {
     zlayer = zt;
 }
 
+// Captions (Settings > SOUND > Captions): the line for this moment of the tape, white
+// on dark boxes at the bottom of the picture, above any crawl or lower third.
+static void draw_captions(float bottom) {
+    if (!cfg_captions || !player_has_video() || player_state() != PLAYER_PLAYING) return;
+    const ProgramInfo* pi = player_program();
+    if (!pi || !pi->tape_url[0]) return;
+    static char cap[CAP_TEXT_MAX + 1];
+    const char* t = NULL;
+    LightLock_Lock(&cap_lock);
+    if (!strcmp(cap_for, pi->tape_url))
+        t = caps_at(&cap_set, pi->seek_start * 1000.0 + ((double)player_clock_ms() - pi->start_pts));
+    if (t) snprintf(cap, sizeof(cap), "%s", t);
+    LightLock_Unlock(&cap_lock);
+    if (!t) return;
+    // Word-wrap to the screen (3 lines at most), keeping the file's own line breaks.
+    const float size = 0.5f, maxw = 380, lh = 17;
+    static char lines[3][CAP_TEXT_MAX + 1], cur[CAP_TEXT_MAX + 1], tryl[2 * CAP_TEXT_MAX + 4];
+    int nl = 0;
+    char* save = NULL;
+    for (char* part = strtok_r(cap, "\n", &save); part && nl < 3; part = strtok_r(NULL, "\n", &save)) {
+        cur[0] = 0;
+        for (char* w = part; *w && nl < 3;) {
+            while (*w == ' ') w++;
+            if (!*w) break;
+            int wl = (int)strcspn(w, " ");
+            snprintf(tryl, sizeof(tryl), "%s%s%.*s", cur, cur[0] ? " " : "", wl, w);
+            if (cur[0] && text_width(size, tryl) > maxw) {
+                memcpy(lines[nl++], cur, sizeof(cur));
+                snprintf(cur, sizeof(cur), "%.*s", wl, w);
+            } else {
+                size_t k = strlen(tryl);
+                if (k > CAP_TEXT_MAX) k = CAP_TEXT_MAX;
+                memcpy(cur, tryl, k); cur[k] = 0;
+            }
+            w += wl;
+        }
+        if (cur[0] && nl < 3) memcpy(lines[nl++], cur, sizeof(cur));
+    }
+    float z = zlayer; zlayer = 0.4f;
+    for (int i = 0; i < nl; i++) {
+        float y = bottom - (nl - i) * lh;
+        float w = text_width(size, lines[i]);
+        rect(200 - w / 2 - 5, y - 1, w + 10, lh, C2D_Color32(0, 0, 0, 0xB8));
+        text(200, y, size, C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF), C2D_AlignCenter, 0, "%s", lines[i]);
+    }
+    zlayer = z;
+}
+
 static void draw_top(void) {
     PlayerState st = player_state();
     const ProgramInfo* pi = player_program();
     const CardSet* cs = player_cards();
+    crawl_drawn = false;
     Channel* shown = chan_at(tuned);
 
     if (player_has_video()) {
@@ -1494,16 +1733,26 @@ static void draw_top(void) {
         if (since && osGetTime() - since > 15000 && !player_notice())
             bulletin(crawl_y, "STILL TUNING IN - big tape or slow server. Hang tight!");
     }
+    static char bq_show[160];
     const char* nt = player_notice();                 // slow server, slideshow...
     if (nt && !sleep_ended) bulletin(crawl_y, nt);
     else if (tuning_in && tune_t0 && osGetTime() - tune_t0 > 20000 && tuner_index_large())   // slow AND a bigger-than-average tape
         bulletin(crawl_y, "A long tape - this one takes a little longer to tune in.");
+    else if (upd_state == UPD_AVAILABLE && st == PLAYER_PLAYING && (!upd_seen_at || osGetTime() - upd_seen_at < 25000)) {
+        if (!upd_seen_at) upd_seen_at = osGetTime();   // a new version: say so for 25 s, once per launch
+        char m[120];
+        if (upd_is_cia()) snprintf(m, sizeof(m), "UPDATE: SPELUNKR %s is out - press SELECT, then APP > Updates to install it.", upd_rel.tag);
+        else snprintf(m, sizeof(m), "UPDATE: SPELUNKR %s is out - get it at " UPD_PAGE, upd_rel.tag);
+        bulletin(crawl_y, m);
+    }
+    else if (bulletin_current(bq_show, sizeof(bq_show))) bulletin(crawl_y, bq_show);   // Wi-Fi, new channels...
     else {                                            // battery low (1 bar or less, not charging): a bulletin now and then
         static u64 batt_shown;
         bool low = batt_lvl <= 1 && !batt_chg;
         if (low && (!batt_shown || osGetTime() - batt_shown > 300000)) batt_shown = osGetTime();
         if (low && osGetTime() - batt_shown < 12000) bulletin(crawl_y, "LOW BATTERY - plug in soon to keep watching.");
     }
+    draw_captions(banner_on ? (crawl_drawn ? 154 : 186) : (crawl_drawn ? 202 : 236));
     if (osGetTime() < toast_until) title_card(200, 116, toast);   // below the SPELUNKR logo on the tuning screen
     if (st == PLAYER_BUFFERING && player_rebuffering() && (osGetTime() / 500) % 2)
         vcr_text(386, 12, 0.55f, C2D_AlignRight, "BUFFERING");
@@ -1728,6 +1977,17 @@ static void draw_chat_direct(void) {
 }
 
 // Live numbers about the stream (SELECT > Stats tab).
+// Stats tab: are there captions for the tape on screen?
+static void caption_status(char* out, size_t n) {
+    const ProgramInfo* pi = player_program();
+    if (!cfg_captions) { snprintf(out, n, "off (Settings > SOUND)"); return; }
+    if (!pi || !pi->tape_url[0]) { snprintf(out, n, "-"); return; }
+    LightLock_Lock(&cap_lock);
+    if (strcmp(cap_for, pi->tape_url)) snprintf(out, n, "checking...");
+    else snprintf(out, n, "%s", cap_status);
+    LightLock_Unlock(&cap_lock);
+}
+
 static void draw_stats(void) {
     double kbs; u16 w, h; bool vok; u32 buf;
     player_stats(&kbs, &w, &h, &vok, &buf);
@@ -1758,7 +2018,8 @@ static void draw_stats(void) {
     LINE("Behind live: %.1f s", lag / 1000.0);
     LINE("Sync nudge %+d ms   volume %.1fx", player_av_offset(), player_volume());
     LINE("Tape: %s", pi ? fit(pi->video_key, 34) : "-");
-    LINE("Wi-Fi: %s   build %s", wifi_ok ? "ok" : "offline", BUILD_ID);
+    { char cs[96]; caption_status(cs, sizeof(cs)); LINE("Captions: %s", cs); }
+    LINE("Wi-Fi: %s   v%s build %s", wifi_ok ? "ok" : "offline", APP_VERSION, BUILD_ID);
     #undef LINE
 }
 
@@ -1925,7 +2186,7 @@ static const RcButton RC[] = {
     { 194, 58, 58, 38, "CH +", RC_CHUP }, { 256, 58, 58, 38, "VOL +", RC_VOLUP },
     { 194, 100, 58, 38, "CH -", RC_CHDN }, { 256, 100, 58, 38, "VOL -", RC_VOLDN },
     { 194, 142, 120, 38, "SPELUNK", RC_SPELUNK },
-    { 194, 184, 38, 38, "PRF", RC_FAV }, { 235, 184, 38, 38, "MUTE", RC_MUTE }, { 276, 184, 38, 38, "SLP", RC_SLEEP },
+    { 194, 184, 38, 38, "CC", RC_FAV }, { 235, 184, 38, 38, "MUTE", RC_MUTE }, { 276, 184, 38, 38, "SLP", RC_SLEEP },
     { 194, 30, 38, 24, "-", RC_BRDN }, { 235, 30, 38, 24, "+", RC_BRUP }, { 276, 30, 38, 24, "DIAL", RC_STYLE },
 };
 static u64 rc_digit_at;
@@ -1961,9 +2222,12 @@ static void rc_press(int id) {
     case RC_VOLUP: volume_step(+1); break;
     case RC_VOLDN: volume_step(-1); break;
     case RC_SPELUNK: spelunk(); break;
-    case RC_FAV:                                     // PRF: the profile switcher (not while locked)
-        if (!ctl_locked) want_profiles = 1;
-        else { snprintf(toast, sizeof(toast), "Controls locked - L + R + Y to unlock"); toast_until = osGetTime() + 1800; }
+    case RC_FAV: // CC: captions on/off (profiles stay in Settings > APP > Profile)
+        cfg_captions = !cfg_captions;
+        log_printf("settings: captions %s (remote)", cfg_captions ? "on" : "off");
+        snprintf(toast, sizeof(toast), "Captions %s", cfg_captions ? "on" : "off");
+        toast_until = osGetTime() + 1500;
+        save_at = osGetTime() + 2000;                   // (the worker saves it)
         break;
     case RC_MUTE: mute_toggle(); break;
     case RC_SLEEP: sleep_cycle(); break;
@@ -2307,6 +2571,49 @@ static u32 choose(C3D_RenderTarget* top, C3D_RenderTarget* bot, const char* titl
     return 0;
 }
 
+// Settings > APP > Updates: confirm, then download + install with a progress bar.
+static void tune_now(int i);
+static void update_run(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
+    char body[260];
+    if (!upd_is_cia()) {
+        snprintf(body, sizeof(body), "SPELUNKR %s is out. This copy runs from the Homebrew Launcher, so it can't update itself: get the new version at " UPD_PAGE " (the .cia installs with FBI).", upd_rel.tag);
+        choose(top, bot, "Update available", body, "OK", NULL, NULL);
+        return;
+    }
+    snprintf(body, sizeof(body), "Download and install SPELUNKR %s (%.1f MB)? The channel stops while it installs. Afterwards the app closes: open it again from the HOME Menu.", upd_rel.tag, upd_rel.size / 1048576.0);
+    if (choose(top, bot, "Install update", body, "Install", NULL, "Not now") != KEY_A) return;
+    log_printf("ui: installing update %s", upd_rel.tag);
+    player_stop();                                   // the whole connection goes to the download
+    upd_done = 0;
+    upd_go = 1;
+    while (aptMainLoop() && (upd_go || upd_state == UPD_INSTALLING)) {
+        hidScanInput();                               // (nothing to press: it finishes on its own)
+        float f = upd_rel.size ? (float)upd_done / upd_rel.size : 0;
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        C2D_TextBufClear(tbuf);
+        C2D_TargetClear(top, COL_BG);
+        C2D_SceneBegin(top);
+        text(200, 40, 1.0f, COL_ACCENT, C2D_AlignCenter, 0, "SPELUNKR");
+        text(200, 90, 0.6f, COL_TEXT, C2D_AlignCenter, 0, "Installing %s", upd_rel.tag);
+        rect(50, 130, 300, 18, COL_PANEL);
+        rect(52, 132, 296 * f, 14, COL_ACCENT);
+        text(200, 158, 0.45f, COL_DIM, C2D_AlignCenter, 0, "%.1f of %.1f MB", upd_done / 1048576.0, upd_rel.size / 1048576.0);
+        C2D_TargetClear(bot, COL_PANEL);
+        C2D_SceneBegin(bot);
+        text(160, 100, 0.5f, COL_TEXT, C2D_AlignCenter, 0, "Keep the power on until it's done.");
+        dim_frame(top, bot);
+        C3D_FrameEnd(0);
+    }
+    if (upd_state == UPD_DONE) {
+        snprintf(body, sizeof(body), "SPELUNKR %s is installed. Press A to close the app, then open it again from the HOME Menu.", upd_rel.tag);
+        choose(top, bot, "Update installed", body, "Close SPELUNKR", NULL, NULL);
+        upd_exit = 1;
+    } else {
+        choose(top, bot, "The update didn't install", upd_err ? upd_err : "Something went wrong. Try again later.", "OK", NULL, NULL);
+        if (tuned >= 0) tune_now(tuned);              // back to the channel
+    }
+}
+
 static long long log_clock_ms(void) { return (long long)osGetTime(); }
 
 // Backlights: bottom on / dim / auto-off, top brightness level.
@@ -2455,6 +2762,19 @@ static void wifi_check(void) {
     int was = wifi_ok;
     wifi_ok = assoc && gethostid() != 0 && !(pm && strstr(pm, "Wi-Fi"));
     if (!was && wifi_ok) wifi_came_back = 1;
+    // Bulletins: only once it's been gone ~6 s (waking up drops Wi-Fi for a moment).
+    static int off_checks;
+    static bool told_lost;
+    if (!wifi_ok) {
+        if (++off_checks == 3) {
+            bulletin_post("NO SIGNAL - the Wi-Fi connection dropped. The channel comes back on its own when Wi-Fi returns.", 15000);
+            told_lost = true;
+        }
+    } else {
+        if (told_lost) bulletin_post("SIGNAL RESTORED - Wi-Fi is back. Tuning in again...", 8000);
+        told_lost = false;
+        off_checks = 0;
+    }
 }
 
 // Battery: the ptm:u service opened just for the reading (never held - see the HOME lesson).
@@ -2768,7 +3088,7 @@ static void show_tips(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
         { "Flipping channels", "B jumps back to the last channel. The REMOTE tab has a number pad, CH +/-, and SPELUNK for a random channel - or switch it to a rotary dial." },
         { "Profiles & what's next", "Press X on a channel to hide it. Settings > APP > Profile gives each person their own channels - or a kid profile behind a PIN. Swipe the guide sideways (or tap NOW | NEXT) to see what's on next." },
         { "Lock & zoom", "L + R + Y locks the controls (no changing channels) - handy for little hands. Push the circle pad up or down to zoom a tape; it's remembered for that tape." },
-        { "Sound & picture", "Left/Right: volume. Y: pause. ZL/ZR: nudge picture vs. sound (remembered for that video). CHAT has live chat and reactions." },
+        { "Sound & picture", "Left/Right: volume. Y: pause. ZL/ZR: nudge picture vs. sound (remembered for that video). C-stick: screenshot. CHAT has live chat and reactions." },
         { "Settings", "SELECT opens Settings: sleep timer, brightness, waiting music, kid mode and more. START quits." },
     };
     int n = (int)(sizeof(T) / sizeof(T[0]));
@@ -2783,20 +3103,20 @@ static void show_tips(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
 static void settings_menu(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
     static const char* BOT[] = { "On", "Dim", "Off when idle" };
     static const char* MUS[] = { "Off", "Smooth jazz", "Chill chiptune", "Elevator muzak" };
-    enum { S_BOTTOM, S_TOP, S_SLEEP, S_AUTOVOL, S_MUSIC, S_MZVOL, S_STATIC, S_SFX, S_SCROLL, S_NET, S_KIDS, S_STATS, S_TIPS, S_ABOUT, S_REACTS, S_FONT, S_N };
+    enum { S_BOTTOM, S_TOP, S_SLEEP, S_AUTOVOL, S_MUSIC, S_MZVOL, S_STATIC, S_SFX, S_SCROLL, S_NET, S_KIDS, S_STATS, S_TIPS, S_ABOUT, S_REACTS, S_FONT, S_UPDATE, S_CAPS, S_N };
     // Three pages, bigger text: L/R (or tapping a page name) switches pages.
     static const char* PAGE_NAMES[3] = { "PICTURE", "SOUND", "APP" };
     static const int PAGES[3][6] = {
         { S_BOTTOM, S_TOP, S_SLEEP, S_SCROLL, S_REACTS, S_FONT },
-        { S_AUTOVOL, S_MUSIC, S_MZVOL, S_STATIC, S_SFX, -1 },
-        { S_NET, S_KIDS, S_STATS, S_TIPS, S_ABOUT, -1 },
+        { S_AUTOVOL, S_MUSIC, S_MZVOL, S_STATIC, S_SFX, S_CAPS },
+        { S_NET, S_KIDS, S_STATS, S_TIPS, S_ABOUT, S_UPDATE },
     };
     int page = 0, row_sel = 0, sel = PAGES[0][0];
     if (!bottom_lit) { bottom_backlight(true); bottom_lit = true; }
     while (aptMainLoop()) {
         hidScanInput();
         u32 d = hidKeysDown();
-        if (d & (KEY_B | KEY_SELECT | KEY_START)) break;
+        if ((d & (KEY_B | KEY_SELECT | KEY_START)) || upd_exit) break;
         muzak_request(true, true);                    // a little music while you browse settings
         int n_rows = 0; while (n_rows < 6 && PAGES[page][n_rows] >= 0) n_rows++;
         if (d & (KEY_L | KEY_R)) { page = (page + ((d & KEY_R) ? 1 : 2)) % 3; row_sel = 0; sfx_play(SFX_CLICK); }
@@ -2823,6 +3143,7 @@ static void settings_menu(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
             else if (sel == S_SCROLL) cfg_autoscroll = !cfg_autoscroll;
             else if (sel == S_REACTS) cfg_reacts = !cfg_reacts;
             else if (sel == S_FONT) cfg_vcrfont = !cfg_vcrfont;
+            else if (sel == S_CAPS) { cfg_captions = !cfg_captions; log_printf("settings: captions %s", cfg_captions ? "on" : "off"); }
             else if (sel == S_TIPS && (d & (KEY_A | KEY_TOUCH))) show_tips(top, bot);
             else if (sel == S_NET) { cfg_dual = (cfg_dual + 3 + dir) % 3; player_set_two_connections(cfg_dual); log_printf("settings: downloads now %d connection%s", cfg_dual + 1, cfg_dual ? "s" : ""); }
             else if (sel == S_KIDS && (d & (KEY_A | KEY_TOUCH))) profile_menu(top, bot);
@@ -2839,11 +3160,16 @@ static void settings_menu(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
             else if (sel == S_ABOUT && (d & (KEY_A | KEY_TOUCH))) {
                 choose(top, bot, "SPELUNKR for New 3DS",
                        "An unofficial client for spelunkr.tv - free TV built from the Internet Archive.\n"
-                       "Up/Down browse - A watch - Y pause - Left/Right volume - ZL/ZR picture sync - L/R tabs - START quit\n"
-                       "SPELUNKR for 3DS (unofficial) - a fan-made app, not made by spelunkr. Watch it on the web at spelunkr.tv. Version " BUILD_ID " by The Logical Shaman. Bug reports: send the newest log from /3ds/spelunkr3ds/logs/",
+                       "Up/Down browse - A watch - Y pause - Left/Right volume - ZL/ZR picture sync - C-stick screenshot - L/R tabs - START quit\n"
+                       "SPELUNKR for 3DS (unofficial) - a fan-made app, not made by spelunkr. Watch it on the web at spelunkr.tv. Version " APP_VERSION " (build " BUILD_ID ") by The Logical Shaman. Bug reports: send the newest log from /3ds/spelunkr3ds/logs/",
                        "Back", NULL, NULL);
             }
-            if (sel != S_ABOUT && sel != S_KIDS && sel != S_TIPS && sel != S_SLEEP) { apply_screens(); config_save(); }
+            else if (sel == S_UPDATE && (d & (KEY_A | KEY_TOUCH))) {
+                if (upd_state == UPD_AVAILABLE) update_run(top, bot);
+                else if (upd_state == UPD_FAILED || upd_state == UPD_ERROR) upd_recheck = 1;   // check again
+                else if (upd_state == UPD_CURRENT) choose(top, bot, "Updates", "You have the newest version of SPELUNKR (v" APP_VERSION "). New versions are checked for each time the app starts.", "OK", NULL, NULL);
+            }
+            if (sel != S_ABOUT && sel != S_KIDS && sel != S_TIPS && sel != S_SLEEP && sel != S_UPDATE) { apply_screens(); config_save(); }
         }
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
         C2D_TextBufClear(tbuf);
@@ -2857,15 +3183,22 @@ static void settings_menu(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
         snprintf(topv, sizeof(topv), "%s", bright_label());
         char slv[16];
         if (cfg_sleep_min) snprintf(slv, sizeof(slv), "%d min", cfg_sleep_min); else snprintf(slv, sizeof(slv), "Off");
-        char mzv[16], stv[16], prof_label[24];
+        char mzv[16], stv[16], prof_label[24], updv[32];
+        switch (upd_state) {
+            case UPD_CURRENT:   snprintf(updv, sizeof(updv), "Up to date"); break;
+            case UPD_AVAILABLE: snprintf(updv, sizeof(updv), "%s - press A", upd_rel.tag); break;
+            case UPD_FAILED:
+            case UPD_ERROR:     snprintf(updv, sizeof(updv), "Couldn't check - A retries"); break;
+            default:            snprintf(updv, sizeof(updv), "%s", upd_version_cmp(APP_VERSION, "0.0.0") == -2 ? "Test build" : "Checking..."); break;
+        }
         snprintf(prof_label, sizeof(prof_label), "%s%s", profiles[prof_cur].name, profiles[prof_cur].kid ? " (kid)" : "");
         snprintf(mzv, sizeof(mzv), "%d of 10", cfg_mzvol);
         if (cfg_static) snprintf(stv, sizeof(stv), "%d of 10", cfg_stvol); else snprintf(stv, sizeof(stv), "Off");
         const char* labels[S_N] = { "Bottom screen", "Top brightness", "Sleep timer", "Auto volume", "Waiting music", "Music volume", "TV static",
-                                    "Sound effects", "Guide auto-scroll", "Downloads", "Profile", "Stats tab", "Show tips", "About SPELUNKR", "Reactions on screen", "Font" };
+                                    "Sound effects", "Guide auto-scroll", "Downloads", "Profile", "Stats tab", "Show tips", "About SPELUNKR", "Reactions on screen", "Font", "Updates", "Captions" };
         const char* vals[S_N] = { BOT[cfg_bottom % 3], topv, slv, cfg_autovol ? "On" : "Off", MUS[cfg_muzak % 4], mzv, stv,
                                   cfg_sfx ? "On" : "Off", cfg_autoscroll ? "On" : "Off", cfg_dual == 2 ? "3 connections" : cfg_dual == 1 ? "2 connections" : "1 connection",
-                                  prof_label, cfg_stats ? "On" : "Off", "", "", cfg_reacts ? "On" : "Off", cfg_vcrfont ? "VCR" : "Classic" };
+                                  prof_label, cfg_stats ? "On" : "Off", "", "", cfg_reacts ? "On" : "Off", cfg_vcrfont ? "VCR" : "Classic", updv, cfg_captions ? "On" : "Off" };
         for (int pg = 0; pg < 3; pg++) {                                   // page tabs
             float x = pg * 106.67f;
             rect(x + 2, 2, 102, 26, pg == page ? COL_ACCENT : COL_ROW);
@@ -2918,7 +3251,7 @@ int main(void) {
         char stamp[32];
         snprintf(stamp, sizeof(stamp), "%04d-%02d-%02d_%02d-%02d", tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday, tmv.tm_hour, tmv.tm_min);
         log_open_session(CONFIG_DIR "/logs", stamp, cid, BUILD_ID);
-        log_printf("SPELUNKR 3DS starting (build %s, console %s, %s)", BUILD_ID, cid, stamp);
+        log_printf("SPELUNKR 3DS starting (v%s, build %s, console %s, %s)", APP_VERSION, BUILD_ID, cid, stamp);
         LightLock_Init(&log_lk);
         log_set_lock(log_lock_fn, log_unlock_fn);
         s32 lp = 0x30;
@@ -2945,6 +3278,8 @@ int main(void) {
     if (!fatal && !(player_ok = player_init())) fatal = is_new ? "Couldn't start the video decoder." : "SPELUNKR needs a New 3DS / New 2DS\n(it uses the hardware video decoder).";
 
     LightLock_Init(&dlock);
+    LightLock_Init(&bq_lock);
+    LightLock_Init(&cap_lock);
     config_load();
     romfsInit();
     atlas_load();                                     // the VCR fonts (64 KB glyph atlas)
@@ -3007,7 +3342,19 @@ int main(void) {
                 down &= ~COMBO; repeat &= ~COMBO;
             }
         }
+        if (down & (KEY_CSTICK_UP | KEY_CSTICK_DOWN | KEY_CSTICK_LEFT | KEY_CSTICK_RIGHT)) {   // C-stick: screenshot of both screens
+            gspWaitForVBlank();                          // (the last frame is complete and on screen)
+            bool ok = shot_take();
+            snprintf(toast, sizeof(toast), ok ? "Screenshot!" : "Still saving the last screenshot...");
+            toast_until = osGetTime() + 1500;
+            if (ok) sfx_play(SFX_CLICK);
+        }
+        {
+            char sm[120];
+            if (shot_poll(sm, sizeof(sm))) { snprintf(toast, sizeof(toast), "%s", sm); toast_until = osGetTime() + 3000; }
+        }
         if ((down & KEY_START) && !ctl_locked) break;   // (locked: no quitting)
+        if (upd_exit) break;                             // an update was just installed: close so it can start fresh
 
         if (fatal) {
             C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
@@ -3164,6 +3511,8 @@ int main(void) {
         {
             const ProgramInfo* pi = player_program();
             const char* k = pi ? pi->video_key : "";
+            const char* tu = pi ? pi->tape_url : "";
+            if (strcmp(cur_tape_url, tu)) { LightLock_Lock(&dlock); snprintf(cur_tape_url, sizeof(cur_tape_url), "%s", tu); LightLock_Unlock(&dlock); }
             if (strcmp(cur_tape_key, k)) {
                 LightLock_Lock(&dlock); snprintf(cur_tape_key, sizeof(cur_tape_key), "%s", k); LightLock_Unlock(&dlock);
                 player_set_av_offset(sync_get(k));     // this tape's own nudge (0 unless you set one)

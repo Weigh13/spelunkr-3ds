@@ -15,12 +15,14 @@
 #include "core/tuner.h"
 #include "core/log.h"
 #include "core/h264poc.h"
+#include "sps_patch.h"
 
 #include <malloc.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #define OUT_W 400
 #define OUT_H 240
@@ -85,10 +87,13 @@ static Packet* packet_new(u8 type, double pts, const void* data, u32 len) {
     return p;
 }
 
+static volatile int src_quit;   // (defined with the stream state below)
 static void push(u8 type, double pts, const void* data, u32 len) {
+    if (src_quit) return;          // a stream thread winding down (channel changed): nothing more of it plays
     Packet* p = packet_new(type, pts, data, len);
     if (!p) return;
     LightLock_Lock(&qlock);
+    if (src_quit) { LightLock_Unlock(&qlock); free(p); return; }   // (checked again under the lock: the queues may have just been cleared)
     if (type == 'V' || type == 'U' || type == 'S') q_push(&vq, p);
     else if (type == 'A') q_push(&aq, p);
     else q_push(&eq, p);
@@ -111,7 +116,17 @@ static char s_chan[64];
 
 static char* d_engine_js;
 static char* d_glue_js;
-static char d_ca[128], d_cache[160];
+static char d_ca[128], d_cache[160], d_idx[180];
+// Channel changes don't wait for the old stream thread (curl can sit in a DNS
+// lookup for seconds, and joining it froze the screen: 8.9 s once). It's told to
+// stop, its sound and pictures are cleared at once, and the new channel starts
+// from player_update as soon as the old thread has finished.
+static Thread wj_thread;                                     // (index cache writer, defined below)
+static int run_later_cb(void (*fn)(void*), void* arg);
+static volatile int wj_cancel;                               // exiting: cut the write in progress short
+static volatile bool src_retiring;    // the old thread was told to stop and hasn't finished yet
+static char pending_chan[64];         // the channel to start once it has
+static u64 retire_t0;
 
 static bool had_stall;          // a stall happened since tuning: use the larger refill target
 static u64 buffering_since;
@@ -210,6 +225,8 @@ static void d_program(void* u, const TunerProgram* p) {
     snprintf(buf + strlen(buf), sizeof(buf) - strlen(buf), "\t%.3f\t", p->info.seek);
     esc_append(buf, sizeof(buf), p->info.video_key);
     snprintf(buf + strlen(buf), sizeof(buf) - strlen(buf), "\t%.0f", p->info.start_ms + p->info.offset * 1000.0);
+    snprintf(buf + strlen(buf), sizeof(buf) - strlen(buf), "\t");
+    esc_append(buf, sizeof(buf), p->info.url);                 // (captions: which file of the item)
     push('P', p->pts_ms, buf, (u32)strlen(buf));
     if (p->info.ncards) {
         snprintf(buf, sizeof(buf), "%u", (unsigned)(p->info.offset * 1000));
@@ -309,7 +326,7 @@ static void direct_main(void* arg) {
     Spelunkr* spk = (http && js) ? spk_new(http, js, "https://data.spelunkr.tv/", "https://spelunkr.tv/broadcast/",
                                            d_cache[0] ? d_cache : NULL, unix_ms_local) : NULL;
     log_printf("tuner: start %s (scheduler %s, %d connection%s)", s_chan, js && !engine_failed(js) ? "ok" : engine_error(js), two_connections + 1, two_connections ? "s" : "");
-    if (!spk) { set_message("Couldn't start the tuner."); state = PLAYER_ERROR; goto done; }
+    if (!spk) { if (!src_quit) { set_message("Couldn't start the tuner."); state = PLAYER_ERROR; } goto done; }
     // Lineup (reused if fetched in the last 10 min). Right after waking, Wi-Fi
     // may not be back yet: keep trying instead of giving up.
     for (int attempt = 0; spk_load_lineup(spk, 10 * 60 * 1000.0); attempt++) {
@@ -322,6 +339,7 @@ static void direct_main(void* arg) {
             log_printf("tuner: lineup still unavailable - fresh connections (try %d)", attempt + 1);
         }
     }
+    if (src_quit) goto done;
     set_message("");
     if (state == PLAYER_CONNECTING) state = PLAYER_BUFFERING;
     TunerConfig cfg;
@@ -356,6 +374,9 @@ static void direct_main(void* arg) {
     cfg.http2 = two_connections ? d_http2 : NULL;
     cfg.http3 = two_connections > 1 ? d_http3 : NULL;
     cfg.sleep_ms = sleep_ms_cb;
+    cfg.index_cache_dir = d_idx[0] ? d_idx : NULL;
+    cfg.run_later = wj_thread ? run_later_cb : NULL;
+    cfg.write_cancel = &wj_cancel;
     TunerSink sink = { NULL, d_program, d_video_start, d_video_au, d_audio, d_message, d_stop, d_wait_room, d_stats, d_reset_video, d_notice, d_slideshow, d_video_wanted };
     if (tuner_run(spk, http, &cfg, s_chan, 0, &sink) && !src_quit) {
         set_message("Tuning failed. Press A to retry.");
@@ -591,6 +612,9 @@ static int dts_n;
 static u32 feed_count, out_delay = 0xFFFFFFFF;   // frames fed before the first came out (B-frame delay)
 static u32 holdback_known;                        // last measured hold-back on this channel (used until re-measured)
 static u32 frames_dropped_late, frames_dup;
+static u32 frames_thinned;                   // 50/60 fps tapes: frames skipped before decoding (nothing depends on them)
+static s32 thin_last_pts = -100000;          // ...time of the last frame fed to the decoder
+static double keep_last_t = -1e9;            // ...display time of the last frame kept for the screen
 
 static void dts_push(s32 t) {
     if (dts_n == DTS_Q) { memmove(dts_q, dts_q + 1, (DTS_Q - 1) * sizeof(s32)); dts_n--; }   // outputs went missing
@@ -755,7 +779,12 @@ static void assign_time(int slot) {
     // 50/60 fps tapes on a 60 Hz screen came out as an uneven ~45 fps (stutter).
     // Every frame is still decoded (later ones depend on them); only every other
     // one is shown - a steady ~30 fps, and half the copying work.
-    if (seg_frame_ms > 0 && seg_frame_ms < 25.0 && !net_slideshow && (seg_frame_n & 1)) { slots[slot].used = false; return; }
+    // (By time, not every other frame: with frames thinned or lost, "every other" gave
+    // uneven gaps. Keep one at least 25 ms after the last kept: a steady ~30 fps.)
+    if (seg_frame_ms > 0 && seg_frame_ms < 25.0 && !net_slideshow) {
+        if (t >= keep_last_t && t < keep_last_t + 25.0) { slots[slot].used = false; return; }
+        keep_last_t = t;
+    }
     slots[slot].t = t;
     slots[slot].used = true;
     slots[slot].shown = false;
@@ -926,6 +955,22 @@ static bool decode_unit(const Packet* p) {
     if (hd == HD_NONE) return true;                                       // audio only: drop video
     if (video_dead) return true;                                          // decoder errored: wait for the next segment
     if (hd == HD_SLIDE && vcl && !unit_is_intra(mvd_in, len)) return true; // slideshow: keyframes only
+    // An SPS without a "bitstream restriction" makes the decoder hold back its whole picture
+    // buffer (16 frames on CH 204's Oakley Tapes, 14 on CH 34's Nicktoons, vs 3-4 on most
+    // tapes), and the frames still held at each keyframe never came out: ~14 of every 60
+    // went missing (stutter). Tell it the stream's real buffer size instead (sps_patch.h).
+    if (!vcl && len > 4 && (mvd_in[mvd_in[2] == 1 ? 3 : 4] & 0x1f) == 7) {
+        static u8 sps_new[1600];
+        SpsPatchInfo si;
+        u32 n = sps_patch(mvd_in, len, sps_new, sizeof(sps_new), &si);
+        if (n && n + 3 <= MVD_INBUF_SIZE) {
+            memcpy(mvd_in, sps_new, n);
+            log_printf("video: SPS %s - decoder buffer set to %u frames (%u references, reorder %u)",
+                       !si.had_vui ? "had no VUI" : !si.had_restriction ? "had no buffer size" : "asked for a large buffer",
+                       (unsigned)si.new_dpb, (unsigned)si.num_ref, (unsigned)si.new_reorder);
+            len = n;
+        }
+    }
     if (!vcl && len > 4) {                                                // keep the stream's SPS / PPS
         u32 h = mvd_in[2] == 1 ? 3 : 4;
         u8 t = mvd_in[h] & 0x1f;
@@ -969,6 +1014,15 @@ static bool decode_unit(const Packet* p) {
     if (timed && vcl && !seg_first_au && cur_pts - (s32)audio_clock_peek() < -120 && unit_is_disposable(mvd_in, len)) {
         frames_dropped_late++;
         return true;
+    }
+    // 50/60 fps tapes: the decoder makes only ~46 of 62.5 frames a second (CH 204 Oakley
+    // Tapes) and the screen shows ~30, so the shown frames came out unevenly (jitter). Skip
+    // frames nothing depends on until ~28 ms after the last one fed: the decoder keeps up
+    // and the frames it makes are evenly spaced.
+    if (timed && vcl && !seg_first_au && seg_frame_ms > 0 && seg_frame_ms < 25.0 && !net_slideshow) {
+        bool soon = cur_pts >= thin_last_pts && cur_pts - thin_last_pts < 28;
+        if (soon && unit_is_disposable(mvd_in, len)) { frames_thinned++; return true; }
+        thin_last_pts = cur_pts;
     }
     // Drain a frame the decoder is holding before feeding new data.
     if (drain_pending) {
@@ -1041,6 +1095,7 @@ static void segment_start(const Packet* p) {
     if (fps < 1) fps = 29.97;
     seg_frame_ms = 1000.0 / fps;
     seg_frame_n = 0;
+        thin_last_pts = -100000; keep_last_t = -1e9;
     timed = true;
     clear_slots();
     set_video_size((u16)w, (u16)h);
@@ -1166,8 +1221,8 @@ static int split_tabs(char* s, char** f, int max) {
 static void apply_event(Packet* p) {
     char* s = (char*)p->data;
     if (p->type == 'P') {
-        char* f[11] = { 0 };
-        int nf = split_tabs(s, f, 11);
+        char* f[12] = { 0 };
+        int nf = split_tabs(s, f, 12);
         if (nf < 7) return;
         unescape(f[0]); unescape(f[5]);
         snprintf(program.title, sizeof(program.title), "%s", f[0]);
@@ -1181,6 +1236,7 @@ static void apply_event(Packet* p) {
         program.seek_start = nf > 8 ? atof(f[8]) : 0;
         snprintf(program.video_key, sizeof(program.video_key), "%s", nf > 9 ? f[9] : "");
         program.sched_ms = nf > 10 ? atof(f[10]) : 0;
+        snprintf(program.tape_url, sizeof(program.tape_url), "%s", nf > 11 ? f[11] : "");
         program.start_pts = p->pts < 0 ? 0 : (u32)p->pts;
         have_program = true;
         cards.active = false;
@@ -1244,21 +1300,73 @@ bool player_init(void) {
     return v_thread != NULL;
 }
 
+// Background writer: index cache files (and screenshots) are written here, never on
+// the tuner's way to a picture. Writes made below the screen thread crawled at
+// 33-42 KB/s whenever a channel was playing (fast, 2+ MB/s, while tuning), so it
+// now runs just above the screen thread like the log thread: it spends nearly all
+// its time waiting on the card, so it only takes the CPU in short bursts.
+#define WJOBS 8
+static struct { void (*fn)(void*); void* arg; } wjobs[WJOBS];
+static int wj_head, wj_n;
+static LightLock wj_lock;
+static Thread wj_thread;
+static volatile bool wj_quit;
+static void writer_main(void* a) {
+    (void)a;
+    for (;;) {
+        void (*fn)(void*) = NULL; void* arg = NULL;
+        LightLock_Lock(&wj_lock);
+        if (wj_n) { fn = wjobs[wj_head].fn; arg = wjobs[wj_head].arg; wj_head = (wj_head + 1) % WJOBS; wj_n--; }
+        LightLock_Unlock(&wj_lock);
+        if (fn) { fn(arg); continue; }
+        if (wj_quit) break;
+        svcSleepThread(100 * 1000000LL);
+    }
+}
+int player_run_later(void (*fn)(void*), void* arg) { return wj_thread ? run_later_cb(fn, arg) : 0; }
+static int run_later_cb(void (*fn)(void*), void* arg) {
+    LightLock_Lock(&wj_lock);
+    int ok = !wj_quit && wj_n < WJOBS;
+    if (ok) { int i = (wj_head + wj_n) % WJOBS; wjobs[i].fn = fn; wjobs[i].arg = arg; wj_n++; }
+    LightLock_Unlock(&wj_lock);
+    return ok;
+}
+static void writer_start(void) {
+    if (wj_thread) return;
+    LightLock_Init(&wj_lock);
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    wj_thread = threadCreate(writer_main, NULL, 32 * 1024, prio - 1, -2, false);
+    log_printf("cache writer: %s", wj_thread ? "started" : "couldn't start - writing on the tuner thread");
+}
+
 void player_set_direct(const char* engine_js, const char* glue_js, const char* ca_path, const char* cache_dir) {
     free(d_engine_js); free(d_glue_js);
     d_engine_js = strdup(engine_js ? engine_js : "");
     d_glue_js = strdup(glue_js ? glue_js : "");
     snprintf(d_ca, sizeof(d_ca), "%s", ca_path ? ca_path : "");
     snprintf(d_cache, sizeof(d_cache), "%s", cache_dir ? cache_dir : "");
+    d_idx[0] = 0;
+    if (d_cache[0]) {                                // tape indexes kept on the card (core/idxcache.h)
+        snprintf(d_idx, sizeof(d_idx), "%s/idx", d_cache);
+        mkdir(d_idx, 0777);
+        writer_start();
+    }
 }
 
+static void stop_cleanup(void);
 void player_stop(void) {
+    src_retiring = false;                           // (a channel waiting to start: cancelled)
+    pending_chan[0] = 0;
     if (src_thread) {
         src_quit = true;
         threadJoin(src_thread, U64_MAX);
         threadFree(src_thread);
         src_thread = NULL;
     }
+    stop_cleanup();
+}
+static void stop_cleanup(void) {
     state = PLAYER_IDLE;                            // video thread goes idle after its current pass
     LightLock_Lock(&vlock);
     LightLock_Lock(&qlock);
@@ -1307,8 +1415,23 @@ void player_tune(const char* host, int port, const char* channel_id) {
     start_thread(server_main, 32 * 1024, false);
 }
 
+static void start_direct(const char* channel_id);
 void player_tune_direct(const char* channel_id) {
+    char ch[64];
+    snprintf(ch, sizeof(ch), "%s", channel_id);
+    if (src_thread && threadJoin(src_thread, 0) != 0) {   // still running: tell it to stop, don't wait for it
+        snprintf(pending_chan, sizeof(pending_chan), "%s", ch);
+        if (!src_retiring) { src_retiring = true; retire_t0 = osGetTime(); }
+        src_quit = true;
+        stop_cleanup();                              // its sound and pictures go now (its later output is dropped)
+        set_message("Tuning...");
+        state = PLAYER_CONNECTING;
+        return;                                      // player_update starts pending_chan once it has finished
+    }
     player_stop();
+    start_direct(ch);
+}
+static void start_direct(const char* channel_id) {
     snprintf(s_chan, sizeof(s_chan), "%s", channel_id);
     memset(&program, 0, sizeof(program));
     set_message("Tuning...");
@@ -1332,6 +1455,18 @@ void player_tune_direct(const char* channel_id) {
 }
 
 void player_update(void) {
+    if (src_retiring && src_thread && threadJoin(src_thread, 0) == 0) {   // the old channel's thread has finished
+        threadFree(src_thread);
+        src_thread = NULL;
+        src_retiring = false;
+        u64 waited = osGetTime() - retire_t0;
+        if (waited > 300) log_printf("player: previous channel took %llu ms to stop (the screen didn't wait)", (unsigned long long)waited);
+        stop_cleanup();
+        char ch[64];
+        snprintf(ch, sizeof(ch), "%s", pending_chan);
+        pending_chan[0] = 0;
+        if (ch[0]) start_direct(ch);
+    }
     // Slideshow watchdog: no picture 9 s after it started -> sound only (the tuner
     // stops downloading video), so it's never the tuning image with sound.
     if (net_slideshow && !net_sound_only && slide_since && osGetTime() - slide_since > 9000 && frames_decoded == slide_frames0) {
@@ -1419,10 +1554,10 @@ void player_update(void) {
         vs_loop_max = loop_max; vs_slow_loops = slow_loops;
         if (state == PLAYER_PLAYING && timed) {
             static const char* hd_names[] = { "direct", "HD probe", "HD shrink", "HD slideshow", "audio only" };
-            log_printf("video: decoded %.1f/s, shown %.1f/s, %u skipped, decoder %.1f ms, %ux%u -> %ux%u (%s), %u repeats dropped, %u late frames not decoded, hold-back %u",
-                       vs_dec_fps, vs_show_fps, (unsigned)vs_late, vs_mvd_ms, vw, vh, dec_w, dec_h, hd_names[hd],
-                       (unsigned)frames_dup, (unsigned)frames_dropped_late, out_delay == 0xFFFFFFFF ? 0u : (unsigned)out_delay);
-            frames_dup = 0; frames_dropped_late = 0;
+            log_printf("video: decoded %.1f/s (%.1f/s fed), shown %.1f/s, %u skipped, decoder %.1f ms, %ux%u -> %ux%u (%s), %u repeats dropped, %u late + %u thinned frames not decoded, hold-back %u",
+                       vs_dec_fps, mvd_calls / secs, vs_show_fps, (unsigned)vs_late, vs_mvd_ms, vw, vh, dec_w, dec_h, hd_names[hd],
+                       (unsigned)frames_dup, (unsigned)frames_dropped_late, (unsigned)frames_thinned, out_delay == 0xFFFFFFFF ? 0u : (unsigned)out_delay);
+            frames_dup = 0; frames_dropped_late = 0; frames_thinned = 0;
             log_printf("audio: level rms %.0f peak %d - auto x%.1f, limiter allows x%.1f, applied x%.1f (volume x%.1f)",
                        vol_dbg_rms, vol_dbg_peak, vol_dbg_auto, vol_dbg_limit, vol_dbg_gain, vol_q8 / 256.0f);
             vs_resorted = frames_resorted - vs_resorted0;
@@ -1491,6 +1626,13 @@ static void video_main(void* arg) {
 
 void player_exit(void) {
     player_stop();
+    if (wj_thread) {                                 // finish the write in progress; drop any still waiting (exiting)
+        LightLock_Lock(&wj_lock);
+        if (wj_n) log_printf("cache writer: %d save%s dropped at exit", wj_n, wj_n > 1 ? "s" : "");
+        wj_n = 0; wj_quit = true; wj_cancel = 1;     // (the write in progress stops after its current 64 KB)
+        LightLock_Unlock(&wj_lock);
+        threadJoin(wj_thread, U64_MAX); threadFree(wj_thread); wj_thread = NULL;
+    }
     if (v_thread) { v_quit = 1; threadJoin(v_thread, U64_MAX); threadFree(v_thread); v_thread = NULL; }
     if (d_http) { http_free(d_http); d_http = NULL; }
     if (d_http2) { http_free(d_http2); d_http2 = NULL; }
