@@ -15,7 +15,11 @@ jobs:
     runs-on: ubuntu-latest
     container: devkitpro/devkitarm:latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+
+      - name: Check that a release tag matches 3ds/VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: test "$GITHUB_REF_NAME" = "v$(tr -d '[:space:]' < 3ds/VERSION)" || { echo "Tag $GITHUB_REF_NAME does not match 3ds/VERSION"; exit 1; }
 
       - name: Install CIA tools (makerom, bannertool)
         run: |
@@ -25,6 +29,7 @@ jobs:
           curl -fsSL -o /tmp/bt.zip https://github.com/diasurgical/bannertool/releases/download/1.2.0/bannertool.zip
           unzip -o -j /tmp/bt.zip linux-x86_64/bannertool -d /usr/local/bin && chmod +x /usr/local/bin/bannertool
           dkp-pacman -S --noconfirm --needed 3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib || true
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"   # (so the build ID is the commit, not "dev")
 
       # Updates can be uploaded as one archive (spelunkr3ds.tar.xz): unpack it into
       # the repo, commit, and build from the new files.
@@ -48,7 +53,7 @@ jobs:
         working-directory: 3ds
         run: make && make cia
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: spelunkr3ds
           path: |
