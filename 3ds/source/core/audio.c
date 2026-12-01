@@ -125,7 +125,9 @@ int aac_decode(AacDec* d, const uint8_t* frame, uint32_t len, audio_out_fn out, 
         else if (d->lvl_r > 0.002f && d->lvl_l < d->lvl_r * 0.03f) side = 2;
         if (side != d->mono_side) {
             d->mono_side = side;
-            if (side) log_printf("audio: sound only on the %s channel - playing it on both", side == 1 ? "left" : "right");
+            static int logged_side;                                     // (a new decoder per segment re-detects it: log it once)
+            if (side && side != logged_side) log_printf("audio: sound only on the %s channel - playing it on both", side == 1 ? "left" : "right");
+            if (side) logged_side = side;
         }
         if (d->mono_side == 1) for (size_t i = 0; i + 1 < n; i += 2) f[i + 1] = f[i];
         else if (d->mono_side == 2) for (size_t i = 0; i + 1 < n; i += 2) f[i] = f[i + 1];

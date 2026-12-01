@@ -53,3 +53,6 @@ const char* http_error(const Http* h);
 // Any transfer in progress aborts promptly once *flag becomes nonzero
 // (so switching channels never waits on a slow download).
 void http_set_cancel(Http* h, volatile int* flag);
+// Optional: share DNS answers and TLS sessions across every Http (lock/unlock get a
+// curl_lock_data number, 0-7). Call once at start-up; the 3DS app doesn't use it.
+void http_enable_share(void (*lock)(int data), void (*unlock)(int data));

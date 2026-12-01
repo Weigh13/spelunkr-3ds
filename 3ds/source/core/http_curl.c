@@ -8,8 +8,16 @@
 #include <strings.h>
 #include <time.h>
 
+// Each app names itself (spelunkr's condition: a User-Agent containing "spelunkr").
+// The 3DS build uses this default; the PC and Switch builds pass their own with -D.
+#ifndef SPK_USER_AGENT
+#define SPK_USER_AGENT "spelunkr-3ds/1.0 (Nintendo 3DS; unofficial; +https://spelunkr.tv)"
+#endif
+
 volatile uint64_t http_total_bytes;   // every body byte received, all connections
 static uint8_t warm_sink[8];
+
+typedef struct { uint8_t* p; size_t len, cap; } Fixed;
 
 struct Http {
     CURL*   curl;
@@ -19,6 +27,12 @@ struct Http {
     volatile int* cancel;
     CURLM*  multi;          // parallel range reads (owned by the "primary" client)
     int warming, warmed;   // extra connections being / already connected early
+    // Warm-up bookkeeping lives with the primary client (not in globals), so two
+    // tuners running at once (PC: the old channel winding down while the new one
+    // starts) can't take each other's connections out of their multi handles.
+    struct Http* warm_hs[4];
+    int warm_n, warm_ok;
+    Fixed warm_f[4];
 };
 
 // The 3DS network service gives each socket tiny buffers by default, which
@@ -41,7 +55,6 @@ static int progress_cb(void* u, curl_off_t dt, curl_off_t dn, curl_off_t ut, cur
 }
 
 typedef struct { char* p; size_t len, cap, max; int overflow; } Sink;
-typedef struct { uint8_t* p; size_t len, cap; } Fixed;
 
 static size_t sink_write(char* d, size_t sz, size_t n, void* u) {
     http_total_bytes += sz * n;   // live download meter (STATS tab)
@@ -95,12 +108,33 @@ static size_t header_cb(char* d, size_t sz, size_t n, void* u) {
     return len;
 }
 
+// Optional (PC/Switch): one shared cache of DNS answers and TLS sessions for every
+// connection. A new connection to an archive.org server it has met before can then
+// resume TLS instead of a full handshake (seen taking 1-4 s on the Switch's Wi-Fi).
+// Off unless the app calls http_enable_share() (the 3DS doesn't).
+static CURLSH* g_share;
+static void (*g_share_lock)(int), (*g_share_unlock)(int);
+static void share_lock(CURL* c, curl_lock_data d, curl_lock_access a, void* u) { (void)c; (void)a; (void)u; g_share_lock((int)d); }
+static void share_unlock(CURL* c, curl_lock_data d, void* u) { (void)c; (void)u; g_share_unlock((int)d); }
+void http_enable_share(void (*lock)(int data), void (*unlock)(int data)) {
+    if (g_share || !lock || !unlock) return;
+    CURLSH* sh = curl_share_init();
+    if (!sh) return;
+    g_share_lock = lock; g_share_unlock = unlock;
+    curl_share_setopt(sh, CURLSHOPT_LOCKFUNC, share_lock);
+    curl_share_setopt(sh, CURLSHOPT_UNLOCKFUNC, share_unlock);
+    curl_share_setopt(sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+    curl_share_setopt(sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+    g_share = sh;
+}
+
 static void common(Http* h, const char* url) {
     curl_easy_reset(h->curl);
     curl_easy_setopt(h->curl, CURLOPT_URL, url);
+    if (g_share) curl_easy_setopt(h->curl, CURLOPT_SHARE, g_share);
     curl_easy_setopt(h->curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(h->curl, CURLOPT_MAXREDIRS, 8L);
-    curl_easy_setopt(h->curl, CURLOPT_USERAGENT, "spelunkr-3ds/1.0 (Nintendo 3DS; unofficial; +https://spelunkr.tv)");   // (spelunkr's data host turns away unnamed requests)
+    curl_easy_setopt(h->curl, CURLOPT_USERAGENT, SPK_USER_AGENT);   // (spelunkr's data host turns away unnamed requests)
     curl_easy_setopt(h->curl, CURLOPT_ERRORBUFFER, h->err);
     curl_easy_setopt(h->curl, CURLOPT_CONNECTTIMEOUT, 10L);
     curl_easy_setopt(h->curl, CURLOPT_LOW_SPEED_LIMIT, 512L);   // abort stalled transfers
@@ -348,34 +382,30 @@ int http_range_multi(Http* h, const char* url, int n, const uint64_t* off, const
 // known, a 1-byte request on each one does its TLS handshake (2-3 s of 3DS CPU)
 // in the background while the first connection reads the index. They run in the
 // same multi handle the parallel reads use, so their connections get reused.
-static Http* warm_hs[4];
-static int warm_n;
-static Fixed warm_f[4];
 void http_warm_begin(Http** hs, int n, const char* url) {
     Http* a = hs[0];
     if (!a || n < 2) return;
     if (!a->multi && !(a->multi = curl_multi_init())) return;
     curl_multi_setopt(a->multi, CURLMOPT_MAXCONNECTS, 3L);
-    warm_n = 0;
+    a->warm_n = 0; a->warm_ok = 1;
     for (int i = 1; i < n && i < 4 && hs[i]; i++) {
-        warm_f[i].p = warm_sink; warm_f[i].len = 0; warm_f[i].cap = sizeof(warm_sink);
+        a->warm_f[i].p = warm_sink; a->warm_f[i].len = 0; a->warm_f[i].cap = sizeof(warm_sink);
         common(hs[i], url);
         curl_easy_setopt(hs[i]->curl, CURLOPT_RANGE, "0-0");
         curl_easy_setopt(hs[i]->curl, CURLOPT_ACCEPT_ENCODING, NULL);
         curl_easy_setopt(hs[i]->curl, CURLOPT_WRITEFUNCTION, fixed_write);
-        curl_easy_setopt(hs[i]->curl, CURLOPT_WRITEDATA, &warm_f[i]);
-        if (curl_multi_add_handle(a->multi, hs[i]->curl) == CURLM_OK) warm_hs[warm_n++] = hs[i];
+        curl_easy_setopt(hs[i]->curl, CURLOPT_WRITEDATA, &a->warm_f[i]);
+        if (curl_multi_add_handle(a->multi, hs[i]->curl) == CURLM_OK) a->warm_hs[a->warm_n++] = hs[i];
     }
-    a->warming = warm_n > 0;
+    a->warming = a->warm_n > 0;
 }
-static int warm_ok = 1;
 // A finished transfer that's one of the warm-ups: take it out; when all are done, mark warm.
 static int warm_done(Http* a, CURL* e, CURLcode r) {
-    for (int i = 0; i < warm_n; i++) if (warm_hs[i]->curl == e) {
+    for (int i = 0; i < a->warm_n; i++) if (a->warm_hs[i]->curl == e) {
         curl_multi_remove_handle(a->multi, e);
-        if (r != CURLE_OK) warm_ok = 0;
-        warm_hs[i] = warm_hs[--warm_n];
-        if (!warm_n) { a->warming = 0; a->warmed = warm_ok; warm_ok = 1; }
+        if (r != CURLE_OK) a->warm_ok = 0;
+        a->warm_hs[i] = a->warm_hs[--a->warm_n];
+        if (!a->warm_n) { a->warming = 0; a->warmed = a->warm_ok; a->warm_ok = 1; }
         return 1;
     }
     return 0;

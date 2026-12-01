@@ -2,6 +2,7 @@
 #include "audio.h"
 #include "mp4demux.h"
 #include "log.h"
+#include "idxcache.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -81,11 +82,33 @@ static void rcache_drop(const char* url) {
     for (int i = 0; i < RESOLVE_CACHE; i++) if (!strcmp(rcache[i].url, url)) rcache[i].url[0] = 0;
 }
 
-typedef struct { Http* http; Http* http2; Http* http3; const char* url; } RangeCtx;
+typedef struct { Http* http; Http* http2; Http* http3; const char* url; IxCache* ix; } RangeCtx;
 static int range_read(void* c, uint64_t off, void* buf, uint32_t len) {
     RangeCtx* r = c;
+    IxCache* ix = r->ix;
+    if (ix && ix->recording) {                       // opening / seeking: index bytes we kept last time?
+        const IxPiece* p = ixc_find(ix, off, len);
+        if (p) { memcpy(buf, p->data + (off - p->off), len); ix->hits++; ix->hit_bytes += len; return (int)len; }
+    }
     Http* hs[3] = { r->http, r->http2, r->http2 ? r->http3 : NULL };
-    return http_range_par(hs, hs[2] ? 3 : hs[1] ? 2 : 1, r->url, off, buf, len);   // parallel connections when configured
+    int n = http_range_par(hs, hs[2] ? 3 : hs[1] ? 2 : 1, r->url, off, buf, len);   // parallel connections when configured
+    if (ix && ix->recording && n == (int)len) { ix->misses++; ix->miss_bytes += len; ixc_add(ix, off, buf, len); }
+    return n;
+}
+
+// The cached index is only used if the tape on archive.org is still the same
+// file: the deepest cached piece (sample tables, which change with any re-encode)
+// is read again live and compared. One round trip instead of the usual 7-26.
+// Returns 1 = same, 0 = changed, -1 = couldn't check (network).
+static int ixc_still_valid(IxCache* ix, Http* http, const char* url) {
+    const IxPiece* d = NULL;
+    for (int i = 0; i < ix->n; i++) if (!d || ix->p[i].off > d->off) d = &ix->p[i];
+    if (!d) return 0;
+    uint8_t live[64];
+    uint32_t k = d->len < sizeof(live) ? d->len : (uint32_t)sizeof(live);
+    int got = http_range(http, url, d->off, live, k);
+    if (got < 0) return -1;
+    return got == (int)k && !memcmp(live, d->data, k);
 }
 static int range_readv(void* c, int n, const uint64_t* off, const uint32_t* len, uint8_t* out) {
     RangeCtx* r = c;
@@ -97,6 +120,57 @@ static int range_readv(void* c, int n, const uint64_t* off, const uint32_t* len,
 // and only say it's unavailable once a few tries have failed.
 static void trouble(Run* r, const char* msg) {
     r->sink->message(r->sink->user, r->tries >= 2 ? msg : "Tuning...");
+}
+
+// Writing new index pieces to the card: on a background thread when the app
+// offers one (3DS logs showed some first-time writes crawling at ~30 KB/s, which
+// held up the picture for up to 40 s), otherwise right here.
+typedef struct { IxCache* ix; char dir[300]; char url[700]; int64_t (*now_ms)(void); volatile int* cancel; } IxSaveJob;
+static void ixc_save_job(void* arg) {
+    IxSaveJob* j = arg;
+    IxSaveTimes t;
+    uint32_t new_bytes = 0;
+    for (int i = j->ix->saved_n; i < j->ix->n; i++) new_bytes += j->ix->p[i].len;
+    int fresh = j->ix->saved_n == 0;
+    uint32_t w = ixc_save(j->ix, j->dir, j->url, j->now_ms, &t, j->cancel);
+    if (new_bytes)
+        log_printf("index cache: wrote %.0f of %.0f KB to the card (%s file)%s: open %d ms, write %d ms in %d pieces (slowest %d ms), close %d ms, tidy %d ms",
+                   w / 1024.0, new_bytes / 1024.0, fresh ? "new" : "existing", t.stopped ? ", stopped early (exiting)" : "",
+                   t.open_ms, t.write_ms, t.chunks, t.slowest_ms, t.close_ms, t.prune_ms);
+    ixc_free(j->ix);
+    free(j->ix);
+    free(j);
+}
+// End of an open: log how the index cache did, hand any new pieces over to be written, free it.
+static void ixc_keep(IxCache* ix, const TunerConfig* cfg, const char* url) {
+    if (!ix) return;
+    uint32_t pending = 0;
+    for (int i = ix->saved_n; i < ix->n; i++) pending += ix->p[i].len;
+    if (ix->hits || ix->misses)
+        log_printf("index cache: %u of %u reads from the card (%.0f KB), %u from archive.org (%.0f KB); %.0f KB to save",
+                   (unsigned)ix->hits, (unsigned)(ix->hits + ix->misses), ix->hit_bytes / 1024.0, (unsigned)ix->misses, ix->miss_bytes / 1024.0, pending / 1024.0);
+    IxSaveJob* j = pending ? calloc(1, sizeof(IxSaveJob)) : NULL;
+    if (j) {
+        j->ix = ix;
+        snprintf(j->dir, sizeof(j->dir), "%s", cfg->index_cache_dir);
+        snprintf(j->url, sizeof(j->url), "%s", url);
+        j->now_ms = cfg->now_ms;
+        j->cancel = cfg->write_cancel;
+        if (!cfg->run_later) { ixc_save_job(j); return; }
+        if (cfg->run_later(ixc_save_job, j)) return;      // (the job frees everything)
+        log_printf("index cache: background writer busy - not saving this one");
+        free(j);
+    }
+    ixc_free(ix);
+    free(ix);
+}
+static void ixc_forget(IxCache* ix) {               // the open failed: don't trust these bytes next time
+    if (!ix) return;
+    if (ix->hits) {                                  // cached bytes were used: they may be what failed
+        log_printf("index cache: open failed after %u cached reads - deleted", (unsigned)ix->hits);
+        ixc_drop(ix);
+    } else ixc_free(ix);                             // none used (e.g. Wi-Fi dropped): keep the file for next time
+    free(ix);
 }
 
 // Returns 1 if the tape stopped early because of a network/read failure,
@@ -112,7 +186,8 @@ static int play_tape(Run* r, Http* http, const TunerConfig* cfg, const char* src
     else if (http_resolve(http, url, final, sizeof(final)) == 0) { if (nowms) rcache_put(url, final, nowms); }
     else {
         log_printf("tape: resolve failed: %s", http_error(http));
-        r->gone = strstr(http_error(http), "HTTP 404") != NULL;
+        r->gone = strstr(http_error(http), "HTTP 404") != NULL ||   // not found
+              strstr(http_error(http), "HTTP 403") != NULL;    // or restricted now (CH 500 WCW '92: 403 from both servers)
         trouble(r, "This tape is unavailable right now.");
         return 1;
     }
@@ -128,20 +203,42 @@ static int play_tape(Run* r, Http* http, const TunerConfig* cfg, const char* src
         if (k >= sizeof(r->host)) k = sizeof(r->host) - 1;
         memcpy(r->host, h, k); r->host[k] = 0;
     }
-    RangeCtx rc = { http, cfg ? cfg->http2 : NULL, cfg ? cfg->http3 : NULL, final };
+    // Index cache (keyed by the archive.org URL, not the storage server's, which changes).
+    IxCache* ix = (cfg && cfg->index_cache_dir) ? calloc(1, sizeof(IxCache)) : NULL;
+    if (ix) {
+        ixc_load(ix, cfg->index_cache_dir, url, cfg->now_ms ? cfg->now_ms() / 1000 : 0);
+        if (ix->n) {
+            int64_t v0 = cfg->now_ms ? cfg->now_ms() : 0;
+            int same = ixc_still_valid(ix, http, final);
+            if (same > 0)
+                log_printf("index cache: %u KB kept from last time (%d pieces), still matches (%d ms)", (unsigned)(ix->bytes / 1024), ix->n,
+                           cfg->now_ms ? (int)(cfg->now_ms() - v0) : 0);
+            else if (same < 0) { log_printf("index cache: couldn't check it (%s) - not using it this time", http_error(http)); ixc_free(ix); }
+            else { log_printf("index cache: the tape changed on archive.org - reading it fresh"); ixc_drop(ix); ixc_load(ix, cfg->index_cache_dir, url, 0); }
+        }
+        ix->recording = 1;
+    }
+    RangeCtx rc = { http, cfg ? cfg->http2 : NULL, cfg ? cfg->http3 : NULL, final, ix };
     int64_t open_t0 = cfg && cfg->now_ms ? cfg->now_ms() : 0;
     Mp4* m = mp4_open(range_read, &rc);
     if (m) mp4_set_readv(m, range_readv);
     if (m) mp4_set_window(m, (cfg && cfg->http3) ? 3u << 20 : (cfg && cfg->http2) ? 2u << 20 : 1u << 20);   // 1 MB per connection
-    if (!m || mp4_error(m)) { log_printf("tape: open failed: %s", m ? mp4_error(m) : "oom"); trouble(r, "Couldn't read this tape."); rcache_drop(url); mp4_close(m); return 1; }
+    if ((!m || mp4_error(m)) && stopped(r)) { log_printf("tape: open stopped (tuned away)"); mp4_close(m); ixc_keep(ix, cfg, url); return 1; }
+    if (!m || mp4_error(m)) { log_printf("tape: open failed: %s", m ? mp4_error(m) : "oom"); trouble(r, "Couldn't read this tape."); rcache_drop(url); mp4_close(m); ixc_forget(ix); return 1; }
     const Mp4Info* in = mp4_info(m);
     log_printf("tape: %ux%u %.2ffps %.0fs, video %c%c%c%c, audio %uHz %uch, %u req %.0f KB",
                (unsigned)in->width, (unsigned)in->height, in->fps, in->duration,
                (char)(in->video_fourcc >> 24), (char)(in->video_fourcc >> 16), (char)(in->video_fourcc >> 8), (char)in->video_fourcc,
                (unsigned)in->sample_rate, (unsigned)in->channels, (unsigned)mp4_stats(m)->requests, mp4_stats(m)->bytes / 1024.0);
     double vstart = seek;
-    if (mp4_seek(m, seek, &vstart)) { log_printf("tape: seek failed: %s", mp4_error(m)); trouble(r, "Couldn't seek in this tape."); rcache_drop(url); mp4_close(m); return 1; }
+    if (mp4_seek(m, seek, &vstart)) {
+        log_printf("tape: seek failed: %s", mp4_error(m));
+        if (stopped(r)) ixc_keep(ix, cfg, url); else { trouble(r, "Couldn't seek in this tape."); ixc_forget(ix); }
+        rcache_drop(url); mp4_close(m); return 1;
+    }
     log_printf("tape: seek %.1fs -> keyframe %.1fs (%u req, %.0f KB so far)", seek, vstart, (unsigned)mp4_stats(m)->requests, mp4_stats(m)->bytes / 1024.0);
+    ixc_keep(ix, cfg, url);                          // opened and seeking worked: keep the index bytes for next time
+    rc.ix = NULL;                                    // (freed: later reads go straight to the network)
 
     double prog_pts = now_pts(r);
     uint16_t cw = in->coded_width ? in->coded_width : in->width;     // real picture size
