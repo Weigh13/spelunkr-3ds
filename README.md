@@ -1,6 +1,6 @@
 # SPELUNKR for 3DS (unofficial)
 
-[![Downloads](https://img.shields.io/github/downloads/Weigh13/spelunkr-3ds/total?label=downloads)](https://github.com/Weigh13/spelunkr-3ds/releases) [![Latest release](https://img.shields.io/github/v/release/Weigh13/spelunkr-3ds)](https://github.com/Weigh13/spelunkr-3ds/releases/latest) [![YouTube](https://img.shields.io/badge/YouTube-The%20Logical%20Shaman-red?logo=youtube)](https://www.youtube.com/@thelogicalshaman)
+[![Downloads](https://img.shields.io/github/downloads/Weigh13/spelunkr-3ds/total?label=downloads)](https://github.com/Weigh13/spelunkr-3ds/releases) [![Latest release](https://img.shields.io/github/v/release/Weigh13/spelunkr-3ds)](https://github.com/Weigh13/spelunkr-3ds/releases/latest) [![YouTube](https://img.shields.io/badge/YouTube-The%20Logical%20Shaman-red?logo=youtube)](https://www.youtube.com/@thelogicalshaman) [![X](https://img.shields.io/badge/X-@LogicalShaman-black?logo=x)](https://x.com/LogicalShaman)
 
 A fan-made, unofficial New 3DS app for **[spelunkr.tv](https://spelunkr.tv)**, cable TV built from the Internet Archive. Flip channels, browse the guide, read the chat, see reactions float by. Everything you watch is spelunkr.tv's live schedule, in sync with the website.
 
@@ -47,7 +47,7 @@ You need a **New 3DS, New 3DS XL or New 2DS XL** with custom firmware and FBI.
 D-pad or touch to browse the guide, **A** watch, **B** previous channel, **X** hide a channel, **Y** pause, **L/R** tabs, **SELECT** settings, **circle pad** zoom, **L+R+Y** lock the controls, **C-stick** screenshot, **CC** on the remote tab for captions.
 
 ## Support
-SPELUNKR for 3DS is free. If you enjoy it, you can support development on **[Patreon](https://www.patreon.com/cw/TheLogicalShaman)**, and follow along on **[YouTube](https://www.youtube.com/@thelogicalshaman)**.
+SPELUNKR for 3DS is free. If you enjoy it, you can support development on **[Patreon](https://www.patreon.com/cw/TheLogicalShaman)**, and follow along on **[YouTube](https://www.youtube.com/@thelogicalshaman)** and **[X](https://x.com/LogicalShaman)**.
 
 ### Bitcoin
 Prefer Bitcoin? Scan the code with any Bitcoin wallet, or copy the address:
