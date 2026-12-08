@@ -3,7 +3,9 @@
 #pragma once
 #include <stdint.h>
 
-#define AUDIO_OUT_RATE 32000
+#ifndef AUDIO_OUT_RATE                // the PC/Switch build asks for 48 kHz (-D): the Switch
+#define AUDIO_OUT_RATE 32000            // mixes at 48 kHz, and 44.1 kHz tapes interpolated down
+#endif                                  // to 32 kHz alias (harsh hiss on bright tapes)
 #define AUDIO_OUT_CH   2
 
 // Receives converted audio: interleaved stereo frames.
