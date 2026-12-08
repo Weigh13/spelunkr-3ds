@@ -23,3 +23,9 @@ by the app's own code (or were made for it) - no recordings are included.
 - **Share Tech Mono** (c) 2012 Carrois Type Design, Ralph du Carrois, Reserved Font Name "Share", SIL Open Font License 1.1, see `3ds/fonts/OFL-ShareTechMono.txt`.
 
 Both are included only as a pre-rendered glyph atlas (`3ds/fonts/retro_atlas.png`), a Modified Version under the OFL, distributed under the same license.
+
+## Reaction art
+The reaction icons (laugh, skull, shocked, fire, question, sad, heart) are **Twemoji** graphics,
+(c) Twitter, Inc. and other contributors, licensed under **CC-BY 4.0**
+(https://creativecommons.org/licenses/by/4.0/), from https://github.com/jdecked/twemoji (v15.0.0).
+They are included as a small pre-rendered image in `3ds/source/react_atlas.h`.
