@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdbool.h>
 #include <sys/stat.h>
 
 struct Spelunkr {
@@ -80,6 +81,13 @@ static void write_file(const char* path, const char* data, size_t len) {
     if (ok) { remove(path); rename(tmp, path); } else remove(tmp);
 }
 
+// Everything spelunkr serves us is JSON: an object or an array.
+static bool looks_like_json(const char* b) {
+    if (!b) return false;
+    while (*b == ' ' || *b == '\t' || *b == '\r' || *b == '\n' || (unsigned char)*b == 0xEF || (unsigned char)*b == 0xBB || (unsigned char)*b == 0xBF) b++;
+    return *b == '{' || *b == '[';
+}
+
 // Fetches base+path, falling back to the snapshot host.
 static char* fetch(Spelunkr* s, const char* path, size_t* len) {
     char url[400];
@@ -89,10 +97,18 @@ static char* fetch(Spelunkr* s, const char* path, size_t* len) {
         snprintf(url, sizeof(url), "%s%s", bases[i], path);
         char* body = NULL;
         int st = http_get(s->http, url, &body, len, 16u << 20);
-        if (st >= 200 && st < 300) { sync_clock(s); return body; }
+        if (st >= 200 && st < 300 && looks_like_json(body)) { sync_clock(s); return body; }
+        // A 200 that isn't JSON is a web page (Cloudflare's "Attention Required" /
+        // challenge page, ~5 KB). It once got cached as CH SIGNPOST's schedule and the
+        // channel failed every tune after: never accept or keep one.
+        if (st >= 200 && st < 300) log_printf("data: %s%s gave a web page, not data - not keeping it", bases[i], path);
         free(body);
     }
-    fail(s, "couldn't download %s", path);
+    // Say why (a log from a console that "can't reach spelunkr.tv" needs it: no Wi-Fi,
+    // no DNS, a refused certificate and a server error all looked the same before).
+    char why[400];
+    snprintf(why, sizeof(why), "%s (%s)", path, http_error(s->http));
+    fail(s, "couldn't download %s", why);
     return NULL;
 }
 
@@ -103,6 +119,10 @@ static char* fetch_asset(Spelunkr* s, const char* path) {
     if (s->cache[0]) {
         cache_path(s, path, cp, sizeof(cp));
         char* hit = read_file(cp);
+        if (hit && !looks_like_json(hit)) {             // an old bad copy (a web page): throw it away
+            log_printf("data: %s - the saved copy is a web page, fetching it again", path);
+            free(hit); hit = NULL; remove(cp);
+        }
         if (hit) { log_printf("data: %s (cached)", path); return hit; }
     }
     size_t len = 0;
@@ -154,6 +174,7 @@ static int load_timetable(Spelunkr* s) {
     double age = (double)s->local_ms() - fetched;
     char* text = NULL;
     if (s->cache[0] && fetched > 0 && age >= 0 && age < TIMETABLE_MAX_AGE_MS) text = read_file(body);
+    if (text && !looks_like_json(text)) { free(text); text = NULL; }
     if (text) log_printf("data: timetable.json (cached %.0f s ago)", age / 1000);
     else {
         size_t len = 0;
@@ -165,7 +186,9 @@ static int load_timetable(Spelunkr* s) {
                 FILE* f = fopen(meta, "w");
                 if (f) { fprintf(f, "%.0f\n", (double)s->local_ms()); fclose(f); }
             }
-        } else if (s->cache[0] && (text = read_file(body))) {
+        } else if (s->cache[0] && (text = read_file(body)) && !looks_like_json(text)) {
+            free(text); text = NULL;
+        } else if (text) {
             log_printf("data: timetable.json unavailable - using the copy from %.0f min ago", age / 60000);
         }
     }
@@ -197,6 +220,7 @@ int spk_load_lineup(Spelunkr* s, double max_age_ms) {
         double age = (double)s->local_ms() - fetched_local;
         if (fetched_local > 0 && age >= 0 && age < max_age_ms) {
             char* text = read_file(body);
+            if (text && !looks_like_json(text)) { free(text); text = NULL; }
             if (text) {
                 s->offset_ms = offset;
                 s->have_time = 1;
