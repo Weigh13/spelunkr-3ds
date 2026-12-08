@@ -82,7 +82,7 @@ static void rcache_drop(const char* url) {
     for (int i = 0; i < RESOLVE_CACHE; i++) if (!strcmp(rcache[i].url, url)) rcache[i].url[0] = 0;
 }
 
-typedef struct { Http* http; Http* http2; Http* http3; const char* url; IxCache* ix; } RangeCtx;
+typedef struct { Http* http; Http* http2; Http* http3; const char* url; IxCache* ix; int net_fail; } RangeCtx;
 static int range_read(void* c, uint64_t off, void* buf, uint32_t len) {
     RangeCtx* r = c;
     IxCache* ix = r->ix;
@@ -92,6 +92,7 @@ static int range_read(void* c, uint64_t off, void* buf, uint32_t len) {
     }
     Http* hs[3] = { r->http, r->http2, r->http2 ? r->http3 : NULL };
     int n = http_range_par(hs, hs[2] ? 3 : hs[1] ? 2 : 1, r->url, off, buf, len);   // parallel connections when configured
+    if (n < 0) r->net_fail = 1;
     if (ix && ix->recording && n == (int)len) { ix->misses++; ix->miss_bytes += len; ixc_add(ix, off, buf, len); }
     return n;
 }
@@ -164,9 +165,9 @@ static void ixc_keep(IxCache* ix, const TunerConfig* cfg, const char* url) {
     ixc_free(ix);
     free(ix);
 }
-static void ixc_forget(IxCache* ix) {               // the open failed: don't trust these bytes next time
+static void ixc_forget(IxCache* ix, int net_fail) {   // the open failed: don't trust these bytes next time
     if (!ix) return;
-    if (ix->hits) {                                  // cached bytes were used: they may be what failed
+    if (ix->hits && !net_fail) {                     // (a network failure isn't the cached bytes' fault)                                  // cached bytes were used: they may be what failed
         log_printf("index cache: open failed after %u cached reads - deleted", (unsigned)ix->hits);
         ixc_drop(ix);
     } else ixc_free(ix);                             // none used (e.g. Wi-Fi dropped): keep the file for next time
@@ -224,7 +225,7 @@ static int play_tape(Run* r, Http* http, const TunerConfig* cfg, const char* src
     if (m) mp4_set_readv(m, range_readv);
     if (m) mp4_set_window(m, (cfg && cfg->http3) ? 3u << 20 : (cfg && cfg->http2) ? 2u << 20 : 1u << 20);   // 1 MB per connection
     if ((!m || mp4_error(m)) && stopped(r)) { log_printf("tape: open stopped (tuned away)"); mp4_close(m); ixc_keep(ix, cfg, url); return 1; }
-    if (!m || mp4_error(m)) { log_printf("tape: open failed: %s", m ? mp4_error(m) : "oom"); trouble(r, "Couldn't read this tape."); rcache_drop(url); mp4_close(m); ixc_forget(ix); return 1; }
+    if (!m || mp4_error(m)) { log_printf("tape: open failed: %s", m ? mp4_error(m) : "oom"); trouble(r, "Couldn't read this tape."); rcache_drop(url); mp4_close(m); ixc_forget(ix, rc.net_fail); return 1; }
     const Mp4Info* in = mp4_info(m);
     log_printf("tape: %ux%u %.2ffps %.0fs, video %c%c%c%c, audio %uHz %uch, %u req %.0f KB",
                (unsigned)in->width, (unsigned)in->height, in->fps, in->duration,
@@ -232,8 +233,8 @@ static int play_tape(Run* r, Http* http, const TunerConfig* cfg, const char* src
                (unsigned)in->sample_rate, (unsigned)in->channels, (unsigned)mp4_stats(m)->requests, mp4_stats(m)->bytes / 1024.0);
     double vstart = seek;
     if (mp4_seek(m, seek, &vstart)) {
-        log_printf("tape: seek failed: %s", mp4_error(m));
-        if (stopped(r)) ixc_keep(ix, cfg, url); else { trouble(r, "Couldn't seek in this tape."); ixc_forget(ix); }
+        if (stopped(r)) { log_printf("tape: seek stopped (tuned away)"); ixc_keep(ix, cfg, url); }
+        else { log_printf("tape: seek failed: %s", mp4_error(m)); trouble(r, "Couldn't seek in this tape."); ixc_forget(ix, rc.net_fail); }
         rcache_drop(url); mp4_close(m); return 1;
     }
     log_printf("tape: seek %.1fs -> keyframe %.1fs (%u req, %.0f KB so far)", seek, vstart, (unsigned)mp4_stats(m)->requests, mp4_stats(m)->bytes / 1024.0);
@@ -309,6 +310,8 @@ static int play_tape(Run* r, Http* http, const TunerConfig* cfg, const char* src
         }
     }
     int first_audio = 1, n;
+    uint64_t a_base = r->emitted;                    // where this tape's sound starts in the program
+    int a_gaps = 0; double a_gap_s = 0;
     while (buf && !stopped(r) && (n = mp4_next(m, &s)) == 1) {
         double rel_ms = (s.time - seek) * 1000.0;
         // Past the end: stop once the audio budget is full. The AAC decoder
@@ -382,6 +385,21 @@ static int play_tape(Run* r, Http* http, const TunerConfig* cfg, const char* src
             if (t_mark) read_ms += cfg->now_ms() - rt0;
             if (rr) continue;
             if (first_audio) { r->skip = s.time < seek ? (seek - s.time) * AUDIO_OUT_RATE : 0; first_audio = 0; }
+            else if (aac && r->skip < 1 && s.time > seek) {
+                // A hole in the tape's sound: some VHS captures lost audio for moments, and the
+                // file says so by spacing its audio frames out. Play silence for the hole, the way
+                // a PC player does - played back to back, the sound ran ahead of the picture
+                // (CH 8's 1994 NBC/Fox tape has ~20,000 holes, 2,000 s in all: ~8 s off a minute).
+                // Normal tapes never get here: the decoder holds one frame back (~21-46 ms).
+                uint64_t want = a_base + (uint64_t)((s.time - seek) * AUDIO_OUT_RATE);
+                uint64_t gap = want > r->emitted ? want - r->emitted : 0;
+                if (gap > (uint64_t)(0.06 * AUDIO_OUT_RATE) && gap < (uint64_t)(30 * AUDIO_OUT_RATE)) {
+                    static const int16_t zero[2048 * AUDIO_OUT_CH];
+                    if (!a_gaps) log_printf("tape: holes in this tape's sound (first at %.1fs, %.0f ms) - filling them with silence", s.time, gap / FRAMES_PER_MS);
+                    a_gaps++; a_gap_s += gap / (double)AUDIO_OUT_RATE;
+                    while (gap && r->emitted < r->target) { uint32_t c = gap < 2048 ? (uint32_t)gap : 2048; emit(r, zero, c); gap -= c; }
+                }
+            }
             if (!logged_audio) { logged_audio = 1; log_printf("tape: first audio queued"); }
             if (aac) aac_decode(aac, buf, s.size, emit, r);
             else mp3_feed(mp3, buf, s.size, emit, r);
@@ -431,6 +449,7 @@ static int play_tape(Run* r, Http* http, const TunerConfig* cfg, const char* src
     if (failed) rcache_drop(url);                    // a remembered location that fails gets looked up fresh
     if (failed) { log_printf("tape: read error: %s", mp4_error(m)); k->message(k->user, "Lost the signal - reconnecting..."); }
     log_printf("tape: done (%u req, %.0f KB total)", (unsigned)mp4_stats(m)->requests, mp4_stats(m)->bytes / 1024.0);
+    if (a_gaps) log_printf("tape: filled %d holes in the sound (%.1f s of silence)", a_gaps, a_gap_s);
     if (mp3) mp3_flush(mp3, emit, r);
     free(au);
     free(buf);
@@ -445,13 +464,23 @@ static int play_tape(Run* r, Http* http, const TunerConfig* cfg, const char* src
 static void play_bump_audio(Run* r, Http* http, const TunerConfig* cfg, const char* src_url, double seek) {
     char url[700];
     rewrite(cfg, src_url, url, sizeof(url));
+    // Resolve archive.org's redirect once: asked per 64 KB piece, every piece went through the
+    // redirect to a fresh connection (Switch log: 9 new connections, ~1 s of handshake each,
+    // in one 34 s station break).
+    char final[700];
+    double nowms = cfg && cfg->now_ms ? (double)cfg->now_ms() : 0;
+    const char* known = nowms ? rcache_get(url, nowms) : NULL;
+    if (known) snprintf(final, sizeof(final), "%s", known);
+    else if (http_resolve(http, url, final, sizeof(final)) == 0) { if (nowms) rcache_put(url, final, nowms); }
+    else if (stopped(r)) return;
+    else snprintf(final, sizeof(final), "%s", url);
     Mp3Dec* d = mp3_open();
     uint8_t* buf = malloc(65536);
     if (!d || !buf) { free(buf); mp3_close(d); return; }
     mp3_set_skip(d, seek);
     r->skip = 0;
     for (uint64_t off = 0; r->emitted < r->target && !stopped(r);) {
-        int got = http_range(http, url, off, buf, 65536);
+        int got = http_range(http, final, off, buf, 65536);
         if (got <= 0) break;
         mp3_feed(d, buf, (uint32_t)got, emit, r);
         off += (uint64_t)got;
@@ -515,15 +544,36 @@ static void tcache_put(const char* ch, double sched, const SpkTune* t) {
     tcache[i].t = *t;
 }
 
+// Mirrors that worked, for the rest of the session: some storage servers stall on every
+// read for a while (Switch log 2026-12-01: an MST3K tape lost the signal on each re-tune
+// until the mirror took over, ~5 s each time). Flipping back to the channel goes straight
+// to the server that worked.
+#define MIRROR_N 8
+static struct { char tape[700], alt[700]; } mirrors[MIRROR_N];
+static int mirror_next;
+static const char* mirror_get(const char* tape) {
+    for (int i = 0; i < MIRROR_N; i++) if (mirrors[i].tape[0] && !strcmp(mirrors[i].tape, tape)) return mirrors[i].alt;
+    return NULL;
+}
+static void mirror_put(const char* tape, const char* alt) {
+    int k = -1;
+    for (int i = 0; i < MIRROR_N; i++) if (mirrors[i].tape[0] && !strcmp(mirrors[i].tape, tape)) k = i;
+    if (k < 0) k = mirror_next++ % MIRROR_N;
+    snprintf(mirrors[k].alt, sizeof(mirrors[k].alt), "%s", alt);
+    snprintf(mirrors[k].tape, sizeof(mirrors[k].tape), "%s", tape);
+}
+static void mirror_drop(const char* tape) {
+    for (int i = 0; i < MIRROR_N; i++) if (mirrors[i].tape[0] && !strcmp(mirrors[i].tape, tape)) mirrors[i].tape[0] = 0;
+}
+
 int tuner_run(Spelunkr* spk, Http* http, const TunerConfig* cfg, const char* channel_id,
               double start_ms, TunerSink* sink) {
     Run r;
     memset(&r, 0, sizeof(r));
     r.sink = sink;
     int fails = 0;
-    static char mirror[700], mirror_for[700];      // tape URL -> faster mirror URL (this session)
     static char last_tape[700];                    // so the mirror attempt resets only when the tape changes
-    mirror[0] = mirror_for[0] = last_tape[0] = 0;
+    last_tape[0] = 0;
     int live = start_ms <= 0;
     double sched = live ? spk_now_ms(spk) + (cfg ? cfg->head_start_ms : 0) : start_ms;
     // A remembered program loads ~5 s faster (no schedule calculation), so it gets
@@ -573,7 +623,8 @@ int tuner_run(Spelunkr* spk, Http* http, const TunerConfig* cfg, const char* cha
         char this_url[sizeof(t->url)];
         snprintf(this_url, sizeof(this_url), "%s", t->url);           // the tape's own URL (before any mirror swap)
         if (strcmp(last_tape, this_url)) { snprintf(last_tape, sizeof(last_tape), "%s", this_url); r.mirror_tried = 0; }
-        if (is_tape && t->url[0] && mirror[0] && !strcmp(mirror_for, this_url)) snprintf(t->url, sizeof(t->url), "%s", mirror);
+        const char* mu = is_tape && t->url[0] ? mirror_get(this_url) : NULL;
+        if (mu) { snprintf(t->url, sizeof(t->url), "%s", mu); if (!fails) log_printf("tuner: using the mirror that worked before"); }
         if (is_tape && t->url[0]) {
             r.tries = fails;
             r.gone = 0;
@@ -597,15 +648,18 @@ int tuner_run(Spelunkr* spk, Http* http, const TunerConfig* cfg, const char* cha
                 fails = 0;
                 continue;
             }
-            if ((failed == 2 || (failed == 1 && (fails >= 1 || r.gone) && !r.mirror_tried)) && !stopped(&r) && t->archive_id[0]) {   // slow, failing twice, or "not found": try the other server
+            // Slow, failing twice, "not found", or failing before any of it played (a server that
+            // stalls on every read - retrying it just loses the signal again): try the other server.
+            int never_started = r.emitted < AUDIO_OUT_RATE;
+            if ((failed == 2 || (failed == 1 && (fails >= 1 || r.gone || never_started) && !r.mirror_tried)) && !stopped(&r) && t->archive_id[0]) {
                 r.mirror_tried = 1;
                 char alt[700];
                 if (spk_mirror_url(spk, t->archive_id, this_url, r.host, alt, sizeof(alt)) == 0) {
                     log_printf("tuner: switching to mirror %.120s", alt);
-                    snprintf(mirror_for, sizeof(mirror_for), "%s", this_url);
-                    snprintf(mirror, sizeof(mirror), "%s", alt);
+                    mirror_put(this_url, alt);
                 } else {
                     log_printf("tuner: no mirror available (%s)", spk_error(spk));
+                    if (mu) mirror_drop(this_url);             // the remembered one failed too: back to archive.org's pick
                     if (r.gone) {                              // not found, and nowhere else either: it's gone
                         log_printf("tuner: tape not found on archive.org - waiting for the next program");
                         sink->message(sink->user, "This tape is no longer on archive.org - back with the next show.");
