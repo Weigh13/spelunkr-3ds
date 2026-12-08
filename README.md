@@ -10,14 +10,15 @@ A fan-made, unofficial New 3DS app for **[spelunkr.tv](https://spelunkr.tv)**, c
 
 <p align="center"><img src="docs/feature-tour.png" alt="SPELUNKR for 3DS: the guide, what's on now, chat and reactions, the remote with captions, and the channel dial" width="100%"></p>
 
-## What's new in v1.1
-- **Captions:** turn them on with the **CC** button on the remote (or Settings > SOUND > Captions). They show whenever a tape has a subtitle file on archive.org; the Stats tab tells you if this one does.
-- **Screenshots:** push the **C-stick**. Both screens are saved to `/3ds/spelunkr3ds/screenshots/`.
-- **In-app updates:** from now on, new versions install from **Settings > APP > Updates**.
-- **Faster channel changes:** tapes you've watched before start in about 3 seconds instead of 9, and flipping channels never freezes the screen.
-- **Smoother video** on 60 fps tapes and on tapes that used to stutter.
-- **Bulletins:** news-style crawls when Wi-Fi drops or comes back, and when spelunkr.tv adds a channel.
-- Tapes that have left archive.org now say so and wait for the next show, plus lots of smaller fixes.
+## What's new in v1.2
+- **Favorites:** press **X** on a channel in the guide for a menu: favorite the show (every episode gets a gold star, and a bulletin tells you when it comes on), favorite the channel (a star next to it in the guide), or hide the channel.
+- **Sharper picture:** the top screen now runs in the New 3DS's 800-pixel-wide mode, so tapes keep twice the detail across (3D is off).
+- **TV remote for SPELUNKR on PC / Switch:** Settings > APP > TV remote. Pair with the 4-digit code shown on the TV, then change channels, volume, captions and zoom from your 3DS, send reactions, and see what's on.
+- **Reactions** now use Twemoji art and float over the picture.
+- **Settings reorganized** into PICTURE, SOUND, WATCH and APP, with a description of each setting on the top screen.
+- **Fixes:** sound no longer drifts ahead of the picture on tapes with gaps in their audio, more memory for HD tapes, much less buffering with the TV remote on, channels that fail to tune try again by themselves, plus lots of smaller fixes.
+
+**Updating from v1.1:** Settings > APP > Updates.
 
 **Coming soon:** SPELUNKR for Nintendo Switch and PC.
 
@@ -27,10 +28,11 @@ A fan-made, unofficial New 3DS app for **[spelunkr.tv](https://spelunkr.tv)**, c
 - NOW tab: the show, its year, time left and what's up next
 - Live chat (from Discord) and reactions that float over the picture
 - Remote with keypad, last channel and **Spelunk** (random channel), or an old-school rotary dial
-- Favorites, hidden channels, profiles and kid mode
+- Favorite shows and channels (with a bulletin when a favorite comes on), hidden channels, profiles and kid mode
 - Station breaks with bump cards and music, waiting music and TV static
 - Sleep timer, screen brightness, auto volume, optional VCR-style font
-- Captions, screenshots and in-app updates (new in v1.1)
+- Captions, screenshots and in-app updates
+- Sharp 800-pixel top screen, and a TV remote for SPELUNKR on PC / Switch (new in v1.2)
 
 ## Install
 You need a **New 3DS, New 3DS XL or New 2DS XL** with custom firmware and FBI.
@@ -44,7 +46,7 @@ You need a **New 3DS, New 3DS XL or New 2DS XL** with custom firmware and FBI.
 **Updating:** from v1.1 on, use **Settings > APP > Updates** inside the app. From v1.0, scan the code again (or install the new `.cia`) over the old version. Your settings are kept.
 
 ## Controls
-D-pad or touch to browse the guide, **A** watch, **B** previous channel, **X** hide a channel, **Y** pause, **L/R** tabs, **SELECT** settings, **circle pad** zoom, **L+R+Y** lock the controls, **C-stick** screenshot, **CC** on the remote tab for captions.
+D-pad or touch to browse the guide, **A** watch, **B** previous channel, **X** favorite / hide menu, **Y** pause, **L/R** tabs, **SELECT** settings, **circle pad** zoom, **L+R+Y** lock the controls, **C-stick** screenshot, **CC** on the remote tab for captions.
 
 ## Support
 SPELUNKR for 3DS is free. If you enjoy it, you can support development on **[Patreon](https://www.patreon.com/cw/TheLogicalShaman)**, and follow along on **[YouTube](https://www.youtube.com/@thelogicalshaman)** and **[X](https://x.com/LogicalShaman)**.
