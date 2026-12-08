@@ -8,9 +8,12 @@ A fan-made, unofficial New 3DS app for **[spelunkr.tv](https://spelunkr.tv)**, c
 
 <p align="center"><a href="https://www.youtube.com/@thelogicalshaman"><img src="docs/youtube-thumbnail.png" alt="SPELUNKR for 3DS: cable TV on your 3DS" width="640"></a></p>
 
-<p align="center"><img src="docs/feature-tour.png" alt="SPELUNKR for 3DS: the guide, what's on now, chat and reactions, the remote with captions, and the channel dial" width="100%"></p>
+<p align="center"><img src="docs/feature-tour.png" alt="SPELUNKR for 3DS: the live guide, what's on now with captions, chat and reactions, the remote, the channel dial, bulletins, station breaks and favorites" width="100%"></p>
 
 ## What's new in v1.2
+
+<p align="center"><img src="docs/whats-new-v1.2.png" alt="What's new in SPELUNKR for 3DS v1.2: favorites, a sharper picture, a TV remote for PC and Switch, reactions on the picture, reorganized settings and fixes" width="100%"></p>
+
 - **Favorites:** press **X** on a channel in the guide for a menu: favorite the show (every episode gets a gold star, and a bulletin tells you when it comes on), favorite the channel (a star next to it in the guide), or hide the channel.
 - **Sharper picture:** the top screen now runs in the New 3DS's 800-pixel-wide mode, so tapes keep twice the detail across (3D is off).
 - **TV remote for SPELUNKR on PC / Switch:** Settings > APP > TV remote. Pair with the 4-digit code shown on the TV, then change channels, volume, captions and zoom from your 3DS, send reactions, and see what's on.
