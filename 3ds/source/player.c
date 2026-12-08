@@ -227,6 +227,7 @@ static void d_program(void* u, const TunerProgram* p) {
     snprintf(buf + strlen(buf), sizeof(buf) - strlen(buf), "\t%.0f", p->info.start_ms + p->info.offset * 1000.0);
     snprintf(buf + strlen(buf), sizeof(buf) - strlen(buf), "\t");
     esc_append(buf, sizeof(buf), p->info.url);                 // (captions: which file of the item)
+    snprintf(buf + strlen(buf), sizeof(buf) - strlen(buf), "\t%.0f", p->info.offset > 0 ? p->info.offset * 1000.0 : 0.0);   // how far into the program (NOW tab bar)
     push('P', p->pts_ms, buf, (u32)strlen(buf));
     if (p->info.ncards) {
         snprintf(buf, sizeof(buf), "%u", (unsigned)(p->info.offset * 1000));
@@ -536,7 +537,26 @@ static void hide_video(void);
 // The decoder returned an error. Feeding it more after that crashed the system's
 // decoder service (data abort in mvd) - so stop: keep the sound, drop this
 // segment's picture, and start the next segment on a fresh decoder.
+static bool hd_stills;                      // HD tape whose picture buffer won't fit the decoder: keyframes only, as stills
+static int stills_fails;                    // keyframes the decoder refused in stills mode (this segment)
+static bool hd_slides_ok = true;            // Settings > PICTURE > HD slideshow (off: such tapes play sound only)
+static bool big_dec;                        // the decoder was given more than 15 MB for this HD tape
+static bool big_fallback;                   // ...and refused it: switch to stills at the next unit
+static bool big_refused;                    // (then don't try a bigger decoder again this session)
+static u8 sl_sps_st[512];                   // the stills version of this tape's SPS, for that switch
+static u32 sl_sps_st_n;
 static void video_fault(Result r, const char* what) {
+    if (big_dec && !hd_stills) {             // the bigger decoder didn't take this tape: back to stills
+        log_printf("mvd: %s decode error %08lX with the bigger decoder - switching to stills", what, (unsigned long)r);
+        big_dec = false; big_refused = true; big_fallback = true;
+        return;
+    }
+    if (hd_stills && stills_fails < 4) {     // stills: every keyframe gets a fresh decoder, so try the next one
+        stills_fails++;
+        log_printf("mvd: %s decode error %08lX on a still - trying the next keyframe (%d of 4)", what, (unsigned long)r, stills_fails);
+        mvd_restart = true;
+        return;
+    }
     log_printf("mvd: %s decode error %08lX - picture off for this segment, fresh decoder next time", what, (unsigned long)r);
     video_dead = true;
     mvd_restart = true;
@@ -544,7 +564,8 @@ static void video_fault(Result r, const char* what) {
     set_message("The picture had a problem - sound continues.");
 }
 static int hd = HD_OFF;
-static u16* probe;                          // HD_W * HD_H * 2 bytes, only while an HD tape plays
+static int mvd_mb = 15;                     // the decoder's work memory (MB), from mvd_init_once
+static u16* probe;                          // the HD tape's full frame (probe_bytes), only while one plays
 static int probe_tries;
 static bool probe_full;                     // second probe stage: no shrink, full-size decode
 static s32 cur_pts;                         // pts of the unit being decoded (may be negative: warm-up)
@@ -641,7 +662,7 @@ static bool mvd_init_once(void) {
     if (mvd_ok) return true;
     for (int mb = 15; mb >= 5; mb--) {                 // same fallback ladder as ThirdTube
         Result r = mvdstdInit(MVDMODE_VIDEOPROCESSING, MVD_INPUT_H264, MVD_OUTPUT_BGR565, 1000000 * mb, NULL);
-        if (R_SUCCEEDED(r)) { log_printf("mvd: init ok with %d MB work buffer", mb); mvd_ok = true; mvd_ever = true; return true; }
+        if (R_SUCCEEDED(r)) { log_printf("mvd: init ok with %d MB work buffer", mb); mvd_ok = true; mvd_ever = true; mvd_mb = mb; big_dec = false; return true; }
         log_printf("mvd: init with %d MB failed (%08lX)", mb, (unsigned long)r);
     }
     return false;
@@ -759,7 +780,7 @@ static void upload(const u16* src) {
     frames_shown++;
 }
 
-static int free_slot(void) { for (int i = 0; i < NSLOTS; i++) if (!slots[i].used) return i; return -1; }
+static int free_slot(void) { for (int i = 0; i < NSLOTS; i++) if (!slots[i].used && slots[i].buf) return i; return -1; }   // (a slot moved aside for HD has no buffer)
 static void clear_slots(void) {
     for (int i = 0; i < NSLOTS; i++) { slots[i].used = false; slots[i].pending = false; }
     shown_slot = -1;
@@ -826,6 +847,25 @@ static bool unit_is_disposable(const u8* d, u32 len) {
     return any;
 }
 
+// Takes the SPS / PPS out of an access unit, in place, and returns the new length. CH 12's
+// Bob Ross tapes repeat them in every keyframe, so the patched ones sent at the start of a
+// segment (sps_patch.h) were replaced by the originals - 4 references, 5 frames of memory -
+// before each picture, and the decoder refused it (D86170CC) even in stills mode.
+static u32 strip_param_sets(u8* d, u32 len) {
+    u32 st[64]; int n = 0;
+    for (u32 i = 0; i + 3 < len; i++)
+        if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1) { if (n == 64) return len; st[n++] = i; i += 2; }
+    u32 w = n ? st[0] : len;
+    for (int k = 0; k < n; k++) {
+        u32 a = st[k], b = k + 1 < n ? st[k + 1] : len;
+        u8 t = d[a + 3] & 0x1f;
+        if (t == 7 || t == 8) continue;
+        if (w != a) memmove(d + w, d + a, b - a);
+        w += b - a;
+    }
+    return w;
+}
+
 static bool unit_has_vcl(const u8* d, u32 len) {
     for (u32 i = 0; i + 3 < len; i++)
         if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1) { u8 t = d[i + 3] & 0x1f; if (t == 1 || t == 5) return true; i += 2; }
@@ -842,7 +882,80 @@ static bool unit_is_intra(const u8* d, u32 len) {
     return false;
 }
 
-static void free_probe(void) { if (probe) { linearFree(probe); probe = NULL; } }
+// HD needs a picture buffer the size of the tape's full frame (1440x1088: 3060 KB,
+// 1920x1088: 4080 KB), and ~4060 KB of linear memory is left once everything is set
+// up. Build #141 always asked for the 1920x1088 size and, when that failed, freed one
+// 720p frame slot: 5861 KB free, but in two separate pieces, so it still failed. Now:
+//  1. the buffer is only as big as this tape's frame (1440-wide tapes fit as is);
+//  2. if it still doesn't fit, all four frame slots (which sit together in memory)
+//     go back to the heap, the picture buffer is taken first, and as many slots as
+//     then fit are rebuilt (HD needs one or two). They're all rebuilt when it's freed.
+static u32 probe_bytes;
+static int slots_missing(void) { int n = 0; for (int i = 0; i < NSLOTS; i++) n += !slots[i].buf; return n; }
+static void slots_refill(void) {
+    if (!slots_missing()) return;
+    for (int i = 0; i < NSLOTS; i++)
+        if (!slots[i].buf && (slots[i].buf = linearAlloc(SLOT_BYTES))) { slots[i].used = false; slots[i].pending = false; }
+    if (slots_missing()) log_printf("video: %d frame slot(s) couldn't be rebuilt (%lu KB free)", slots_missing(), (unsigned long)(linearSpaceFree() / 1024));
+}
+static void free_probe(void) { if (probe) { linearFree(probe); probe = NULL; probe_bytes = 0; } slots_refill(); }
+static u16* probe_get(u32 bytes) {
+    if (probe && probe_bytes >= bytes) return probe;
+    if (probe) { linearFree(probe); probe = NULL; probe_bytes = 0; }
+    slots_refill();
+    probe = linearAlloc(bytes);
+    if (!probe) {
+        u32 before = linearSpaceFree() / 1024;
+        for (int i = 0; i < NSLOTS; i++) if (slots[i].buf) { linearFree(slots[i].buf); slots[i].buf = NULL; slots[i].used = false; slots[i].pending = false; }
+        probe = linearAlloc(bytes);
+        int kept = 0;
+        for (int i = 0; i < NSLOTS; i++) if ((slots[i].buf = linearAlloc(SLOT_BYTES))) kept++; else break;
+        if (probe && kept < 1) { linearFree(probe); probe = NULL; }
+        if (!probe) slots_refill();                       // (no HD: every slot back)
+        log_printf("video: HD picture buffer (%lu KB) %s - frame slots moved aside, %d of %d kept (%lu KB free before, %lu after)",
+                   (unsigned long)(bytes / 1024), probe ? "ready" : "still doesn't fit", probe ? kept : NSLOTS - slots_missing(), NSLOTS,
+                   (unsigned long)before, (unsigned long)(linearSpaceFree() / 1024));
+    } else log_printf("video: HD picture buffer ready (%lu KB, %lu KB left)", (unsigned long)(bytes / 1024), (unsigned long)(linearSpaceFree() / 1024));
+    if (probe) probe_bytes = bytes;
+    return probe;
+}
+
+// HD tapes with more reference frames than 15 MB of decoder memory holds (Bob Ross on
+// CH 12: 5 x 3.1 MB frames). Give the decoder more for this tape: the picture buffer and
+// the frame slots go back to the heap first so the bigger block has room, then come back
+// (at least one slot). If anything doesn't fit, everything is put back as it was.
+static bool try_big_decoder(int want) {
+    u32 pbytes = probe_bytes, before = linearSpaceFree() / 1024;
+    if (probe) { linearFree(probe); probe = NULL; probe_bytes = 0; }
+    for (int i = 0; i < NSLOTS; i++) if (slots[i].buf) { linearFree(slots[i].buf); slots[i].buf = NULL; slots[i].used = false; slots[i].pending = false; }
+    if (mvd_ok) { mvdstdExit(); mvd_ok = false; }
+    int got = 0;
+    for (int mb = want + 1; mb >= want && !got; mb--) {
+        Result r = mvdstdInit(MVDMODE_VIDEOPROCESSING, MVD_INPUT_H264, MVD_OUTPUT_BGR565, 1000000 * mb, NULL);
+        if (R_SUCCEEDED(r)) got = mb;
+        else log_printf("mvd: a %d MB decoder was refused (%08lX)", mb, (unsigned long)r);
+    }
+    int kept = 0;
+    if (got) {
+        probe = pbytes ? linearAlloc(pbytes) : NULL;
+        for (int i = 0; i < NSLOTS; i++) if ((slots[i].buf = linearAlloc(SLOT_BYTES))) kept++; else break;
+        if (probe && kept >= 1) {
+            probe_bytes = pbytes; mvd_ok = true; mvd_ever = true; mvd_mb = got; big_dec = true;
+            log_printf("mvd: bigger decoder - %d MB work buffer for this HD tape (%d of %d frame slots, %lu KB free before, %lu after)",
+                       got, kept, NSLOTS, (unsigned long)before, (unsigned long)(linearSpaceFree() / 1024));
+            return true;
+        }
+        log_printf("mvd: a %d MB decoder fits, but then the picture buffer doesn't (%d frame slots) - putting things back", got, kept);
+        if (probe) { linearFree(probe); probe = NULL; }
+        for (int i = 0; i < NSLOTS; i++) if (slots[i].buf) { linearFree(slots[i].buf); slots[i].buf = NULL; }
+        mvdstdExit();
+    }
+    big_refused = true;                                // (the 3DS's linear memory doesn't have the room: don't try again this session)
+    mvd_init_once();                                   // (15 MB, as before)
+    slots_refill();
+    if (pbytes) probe_get(pbytes);
+    return false;
+}
 
 // HD (above 720p): decode into the full-size probe buffer, then settle on
 // shrink (decoder outputs half size), slideshow (keyframes, halved on the CPU)
@@ -888,6 +1001,12 @@ static bool decode_hd(u32 len, bool vcl) {
             sd_fast = false; hd = HD_OFF; free_probe();
             dec_w = slot_w = vw; dec_h = slot_h = vh;
             log_printf("video: half-size frames unavailable - playing at full size");
+            return true;
+        }
+        if ((got || full_write) && !hd_slides_ok) {             // Settings: no slideshow - sound only
+            hd = HD_NONE; free_probe(); hide_video();
+            log_printf("video: HD shrink unavailable and the HD slideshow is off in Settings - sound only");
+            set_message("HD tape - sound only (HD slideshow is off in Settings).");
             return true;
         }
         if (got || full_write) {
@@ -951,6 +1070,32 @@ static bool decode_unit(const Packet* p) {
     if (p->type == 'U') { memcpy(mvd_in, p->data, p->len); len = p->len; }
     else { mvd_in[0] = 0; mvd_in[1] = 0; mvd_in[2] = 1; memcpy(mvd_in + 3, p->data, p->len); len = p->len + 3; }
     bool vcl = unit_has_vcl(mvd_in, len);
+    if (big_fallback) {                                                   // the bigger decoder refused: stills, as before
+        big_fallback = false;
+        if (hd == HD_SCALE) { pic_w *= 2; pic_h *= 2; }                  // (undo the half-size picture)
+        if (mvd_ok) { mvdstdExit(); mvd_ok = false; }
+        mvd_init_once();                                                  // (15 MB first, then the picture buffer)
+        if (!hd_slides_ok || !sl_sps_st_n || !sl_pps_n || !probe_get((u32)vw * vh * 2 + 4096)) {
+            hd = HD_NONE; free_probe(); hide_video(); video_dead = true;
+            log_printf("video: no stills for this HD tape - sound only");
+            set_message(hd_slides_ok ? "This HD tape is too big for the 3DS - sound only." : "HD tape - sound only (HD slideshow is off in Settings).");
+            return true;
+        }
+        memcpy(sl_sps, sl_sps_st, sl_sps_st_n); sl_sps_n = sl_sps_st_n;
+        static u8 pps_st[512];
+        u32 m = pps_patch_stills(sl_pps, sl_pps_n, pps_st, sizeof(pps_st));
+        if (m && m <= sizeof(sl_pps)) { memcpy(sl_pps, pps_st, m); sl_pps_n = m; }
+        hd = HD_PROBE; probe_full = true; probe_tries = 0; dec_w = vw; dec_h = vh;
+        hd_stills = true; stills_fails = 0; video_dead = false;
+        log_printf("video: HD stills (keyframes only) at %ux%u", vw, vh);
+        set_message("HD tape: a new picture every few seconds");
+    }
+    if (vcl && sl_sps_n && sl_pps_n) {                                    // keep the patched SPS / PPS in charge
+        u32 m = strip_param_sets(mvd_in, len);
+        static bool ps_logged = false;
+        if (m != len && !ps_logged) { log_printf("video: this tape repeats its SPS / PPS in keyframes - using the patched ones"); ps_logged = true; }
+        len = m;
+    }
     cur_pts = p->pts;
     if (hd == HD_NONE) return true;                                       // audio only: drop video
     if (video_dead) return true;                                          // decoder errored: wait for the next segment
@@ -963,13 +1108,59 @@ static bool decode_unit(const Packet* p) {
         static u8 sps_new[1600];
         SpsPatchInfo si;
         u32 n = sps_patch(mvd_in, len, sps_new, sizeof(sps_new), &si);
+        // HD: the decoder keeps the stream's reference frames plus the one it's making in
+        // its work memory. Bob Ross on CH 12 (1080p, 4 references: 5 x 3.1 MB) doesn't fit
+        // in 15 MB and the decoder refused the first frame (D86170CC); Between the Lions
+        // (3 references: 4 x 3.1 MB) fits. When it won't fit, show the keyframes as stills:
+        // a keyframe needs no other frame, so the SPS can ask for a 1-frame buffer.
+        bool stills_now = false;
+        if (hd != HD_OFF && hd != HD_NONE && si.parsed) {
+            u32 frames = si.num_ref;
+            if (si.had_restriction && si.old_dpb > frames) frames = si.old_dpb;
+            if (si.new_dpb > frames) frames = si.new_dpb;
+            frames += 1;                                                  // + the picture being made
+            u64 need = (u64)frames * vw * vh * 3 / 2, have = (u64)mvd_mb * 1000000;
+            bool big = false;
+            if (!hd_stills && need + 1000000 > have && !big_refused) {
+                // More decoder memory first (full video); keep the stills SPS in case it refuses.
+                int want = (int)((need + 2000000 + 999999) / 1000000);
+                SpsPatchInfo s3;
+                sl_sps_st_n = sps_patch_ex(mvd_in, len, sl_sps_st, sizeof(sl_sps_st), &s3, 1);
+                if (want <= 22 && sl_sps_st_n) big = try_big_decoder(want);
+                if (big) log_printf("video: this HD tape needs %u frames of decoder memory (%llu KB) - trying full video with the bigger decoder",
+                                    (unsigned)frames, (unsigned long long)(need / 1024));
+            }
+            if (!big && !hd_stills && need + 1000000 > (u64)mvd_mb * 1000000 && !hd_slides_ok) {
+                hd = HD_NONE; free_probe(); hide_video();
+                log_printf("video: this HD tape would be stills and the HD slideshow is off in Settings - sound only");
+                set_message("HD tape - sound only (HD slideshow is off in Settings).");
+            } else if (!big && (hd_stills || need + 1000000 > (u64)mvd_mb * 1000000)) {
+                SpsPatchInfo s2;
+                u32 m = sps_patch_ex(mvd_in, len, sps_new, sizeof(sps_new), &s2, 1);
+                if (m) {
+                    if (!hd_stills) {
+                        log_printf("video: this HD tape needs %u frames of decoder memory (%llu KB; the decoder has %d MB) - showing its keyframes as stills",
+                                   (unsigned)frames, (unsigned long long)(need / 1024), mvd_mb);
+                        set_message("HD tape: a new picture every few seconds");
+                    }
+                    if (!hd_stills) { probe_full = true; probe_tries = 0; dec_w = vw; dec_h = vh; }   // stills: straight to full size (the shrink never gave a picture on a lone keyframe)
+                    hd_stills = true; stills_now = true; n = m;
+                }
+            }
+        }
         if (n && n + 3 <= MVD_INBUF_SIZE) {
             memcpy(mvd_in, sps_new, n);
-            log_printf("video: SPS %s - decoder buffer set to %u frames (%u references, reorder %u)",
+            if (!stills_now) log_printf("video: SPS %s - decoder buffer set to %u frames (%u references, reorder %u)",
                        !si.had_vui ? "had no VUI" : !si.had_restriction ? "had no buffer size" : "asked for a large buffer",
                        (unsigned)si.new_dpb, (unsigned)si.num_ref, (unsigned)si.new_reorder);
             len = n;
         }
+    }
+    if (hd_stills && !vcl && len > 4 && (mvd_in[mvd_in[2] == 1 ? 3 : 4] & 0x1f) == 8) {
+        // Stills: a PPS with no weighted prediction and 1 default reference (sps_patch.h).
+        static u8 pps_new[1600];
+        u32 n = pps_patch_stills(mvd_in, len, pps_new, sizeof(pps_new));
+        if (n && n + 3 <= MVD_INBUF_SIZE) { memcpy(mvd_in, pps_new, n); len = n; }
     }
     if (!vcl && len > 4) {                                                // keep the stream's SPS / PPS
         u32 h = mvd_in[2] == 1 ? 3 : 4;
@@ -977,7 +1168,7 @@ static bool decode_unit(const Packet* p) {
         if (t == 7 && len <= sizeof(sl_sps)) { memcpy(sl_sps, mvd_in, len); sl_sps_n = len; }
         if (t == 8 && len <= sizeof(sl_pps)) { memcpy(sl_pps, mvd_in, len); sl_pps_n = len; }
     }
-    if (net_slideshow && vcl) {
+    if ((net_slideshow || hd_stills) && vcl) {
         // Slow-server slideshow: keyframes only, each on a fresh decoder and
         // treated like the start of a segment - the normal path reliably gets a
         // segment's first picture out, even on tapes whose decoder holds back
@@ -1001,6 +1192,7 @@ static bool decode_unit(const Packet* p) {
             if (R_FAILED(mvdstdProcessVideoFrame(mvd_in, sl_pps_n, 0, NULL))) { video_fault(-1, "slideshow"); return true; }
         }
         memcpy(mvd_in, p->data, p->len); len = p->len;                    // (Annex-B 'U' unit, as above)
+        if (p->type == 'U') len = strip_param_sets(mvd_in, len);         // (the patched SPS / PPS just went in)
         drain_pending = false;
         dts_n = 0; feed_count = 0; out_delay = 0xFFFFFFFF;
         memset(&hpar, 0, sizeof(hpar));
@@ -1019,8 +1211,12 @@ static bool decode_unit(const Packet* p) {
     // Tapes) and the screen shows ~30, so the shown frames came out unevenly (jitter). Skip
     // frames nothing depends on until ~28 ms after the last one fed: the decoder keeps up
     // and the frames it makes are evenly spaced.
-    if (timed && vcl && !seg_first_au && seg_frame_ms > 0 && seg_frame_ms < 25.0 && !net_slideshow) {
-        bool soon = cur_pts >= thin_last_pts && cur_pts - thin_last_pts < 28;
+    // HD tapes shrunk by the decoder: it takes ~35 ms a frame, so it can't make 30 a second and
+    // the frames it dropped late came out unevenly (choppy on CH 400's 1426x1074 cartoons).
+    // Skip frames nothing depends on until ~45 ms after the last one: fewer, but even.
+    bool hd_thin = hd == HD_SCALE && !hd_stills && !net_slideshow;
+    if (timed && vcl && !seg_first_au && ((seg_frame_ms > 0 && seg_frame_ms < 25.0) || hd_thin) && !net_slideshow) {
+        bool soon = cur_pts >= thin_last_pts && cur_pts - thin_last_pts < (hd_thin ? 45 : 28);
         if (soon && unit_is_disposable(mvd_in, len)) { frames_thinned++; return true; }
         thin_last_pts = cur_pts;
     }
@@ -1114,11 +1310,10 @@ static void segment_start(const Packet* p) {
     seg_video_ready = false;
     hide_video();
     seg_waiting_video = true;                        // hold the sound until this segment's first picture
-    hd = HD_OFF; probe_tries = 0; probe_full = false;
+    hd = HD_OFF; probe_tries = 0; probe_full = false; hd_stills = false; stills_fails = 0;
     if (vw > MAX_VW || vh > MAX_VH) {
         if (vw <= HD_W && vh <= HD_H) {
-            if (!probe) probe = linearAlloc(HD_W * HD_H * 2);
-            if (probe) {
+            if (probe_get((u32)vw * vh * 2 + 4096)) {        // (this tape's frame size, plus a margin)
                 hd = HD_PROBE;
                 dec_w = vw / 2; dec_h = vh / 2;                  // ask the decoder to shrink by half
                 log_printf("video: HD tape - asking the decoder to shrink %ux%u to %ux%u", vw, vh, dec_w, dec_h);
@@ -1129,8 +1324,7 @@ static void segment_start(const Packet* p) {
         // second came out on CH 204), and the screen only shows half of it anyway.
         // Ask the decoder for half-size frames: a quarter of the copying. Probed like
         // the HD shrink; if it doesn't shrink, carry on at full size as before.
-        if (!probe) probe = linearAlloc(HD_W * HD_H * 2);
-        if (probe) {
+        if (probe_get(HD_W * HD_H * 2)) {
             hd = HD_PROBE; sd_fast = true;
             dec_w = vw / 2; dec_h = vh / 2;
             log_printf("video: %.0f fps tape - asking the decoder for half-size frames (%ux%u)", fps, dec_w, dec_h);
@@ -1221,8 +1415,8 @@ static int split_tabs(char* s, char** f, int max) {
 static void apply_event(Packet* p) {
     char* s = (char*)p->data;
     if (p->type == 'P') {
-        char* f[12] = { 0 };
-        int nf = split_tabs(s, f, 12);
+        char* f[13] = { 0 };
+        int nf = split_tabs(s, f, 13);
         if (nf < 7) return;
         unescape(f[0]); unescape(f[5]);
         snprintf(program.title, sizeof(program.title), "%s", f[0]);
@@ -1237,6 +1431,7 @@ static void apply_event(Packet* p) {
         snprintf(program.video_key, sizeof(program.video_key), "%s", nf > 9 ? f[9] : "");
         program.sched_ms = nf > 10 ? atof(f[10]) : 0;
         snprintf(program.tape_url, sizeof(program.tape_url), "%s", nf > 11 ? f[11] : "");
+        program.into_ms = nf > 12 ? strtoul(f[12], NULL, 10) : 0;
         program.start_pts = p->pts < 0 ? 0 : (u32)p->pts;
         have_program = true;
         cards.active = false;
@@ -1375,7 +1570,7 @@ static void stop_cleanup(void) {
     audio_reset();
     clear_slots();
     timed = false;
-    hd = HD_OFF;
+    hd = HD_OFF; hd_stills = false;
     free_probe();
     LightLock_Unlock(&vlock);
     hide_video();
@@ -1488,8 +1683,11 @@ void player_update(void) {
             state = PLAYER_PLAYING;
             set_message("");
             log_printf("player: playing (%u ms buffered after %llu ms)", q, (unsigned long long)(osGetTime() - buffering_since));
-            if (!had_stall) {                         // remember how long tunes take here (for the live head start)
-                u32 took = (u32)(osGetTime() - buffering_since);
+            u32 took = (u32)(osGetTime() - buffering_since);
+            // Remember how long tunes take here (for the live head start). Not one that sat
+            // waiting for Wi-Fi or retrying (39 s, even 260 s, were seen): one of those pushed
+            // the head start from 8.5 s to 20 s for every tune after it.
+            if (!had_stall && took <= 30000) {
                 if (tune_was_cached) tune_ms_hist_c[tune_ms_n_c++ % 5] = took;   // remembered: its own average
                 else tune_ms_hist[tune_ms_n++ % 5] = took;
             }
@@ -1515,7 +1713,7 @@ void player_update(void) {
     u32 now = audio_clock();
     {   // Is the audio clock (which video follows) smooth? And is the main loop on time?
         u64 w = osGetTime();
-        if (last_update_ms) {
+        if (last_update_ms && w >= last_update_ms) {      // (the clock can step back: that's no slow loop)
             u32 dt = (u32)(w - last_update_ms);
             if (dt > loop_max) loop_max = dt;
             if (dt > 25) slow_loops++;
@@ -1724,6 +1922,7 @@ s64 player_live_lag_ms(double now_unix_ms) {
     double at = program.sched_ms + ((double)clock_ms - program.start_pts);
     return (s64)(now_unix_ms - at);
 }
+void player_set_hd_slideshow(bool on) { hd_slides_ok = on; log_printf("settings: HD slideshow %s", on ? "on" : "off"); }
 void player_set_av_offset(int ms) { av_offset_ms = ms < -300 ? -300 : ms > 300 ? 300 : ms; }
 int player_av_offset(void) { return av_offset_ms; }
 
