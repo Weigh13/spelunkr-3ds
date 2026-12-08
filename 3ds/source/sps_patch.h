@@ -56,13 +56,23 @@ typedef struct {
     int had_vui, had_restriction;          // what the SPS had
     uint32_t old_dpb, old_reorder;         // its old values (when it had them)
     uint32_t num_ref, new_dpb, new_reorder;
+    int parsed;                            // 1 when num_ref / old_dpb were read (even if nothing changed)
 } SpsPatchInfo;
 
 // in: one SPS NAL unit in Annex-B form (00 00 01 or 00 00 00 01 start code).
 // out: the rewritten unit (same start code), at most out_cap bytes.
 // Returns the new length, or 0 if nothing was changed (unsupported, or the SPS
 // already asks for few enough frames: then feed the original).
+// sps_patch_ex: the same, plus "stills" mode (stills = 1): the SPS is rewritten for a
+// decoder that will only ever see keyframes, each on a fresh decoder - 1 reference
+// frame, a 1-frame buffer, no reordering, frame-number gaps allowed. A 1080p tape that
+// needs more picture buffer than the decoder's work memory (Bob Ross on CH 12: 4
+// references + the picture being made = 5 x 3.1 MB > 15 MB) then still gives stills.
+static uint32_t sps_patch_ex(const uint8_t* in, uint32_t len, uint8_t* out, uint32_t out_cap, SpsPatchInfo* info, int stills);
 static uint32_t sps_patch(const uint8_t* in, uint32_t len, uint8_t* out, uint32_t out_cap, SpsPatchInfo* info) {
+    return sps_patch_ex(in, len, out, out_cap, info, 0);
+}
+static uint32_t sps_patch_ex(const uint8_t* in, uint32_t len, uint8_t* out, uint32_t out_cap, SpsPatchInfo* info, int stills) {
     memset(info, 0, sizeof(*info));
     uint32_t sc = (len > 4 && !in[0] && !in[1] && in[2] == 1) ? 3 : (len > 5 && !in[0] && !in[1] && !in[2] && in[3] == 1) ? 4 : 0;
     if (!sc || (in[sc] & 0x1f) != 7 || len > 1024) return 0;
@@ -92,8 +102,11 @@ static uint32_t sps_patch(const uint8_t* in, uint32_t len, uint8_t* out, uint32_
         if (n > 255) return 0;
         for (uint32_t i = 0; i < n; i++) spsr_ue(&r);
     }
+    uint32_t ref_at = r.pos;                         // max_num_ref_frames .. gaps flag: rewritten in stills mode
     info->num_ref = spsr_ue(&r);
-    spsr_u(&r, 1); spsr_ue(&r); spsr_ue(&r);
+    spsr_u(&r, 1);
+    uint32_t ref_end = r.pos;
+    spsr_ue(&r); spsr_ue(&r);
     if (!spsr_u(&r, 1)) spsr_u(&r, 1);               // frame_mbs_only, mb_adaptive
     spsr_u(&r, 1);                                   // direct_8x8
     if (spsr_u(&r, 1)) { spsr_ue(&r); spsr_ue(&r); spsr_ue(&r); spsr_ue(&r); }
@@ -121,20 +134,28 @@ static uint32_t sps_patch(const uint8_t* in, uint32_t len, uint8_t* out, uint32_
         }
         if (r.err) return 0;
     }
+    info->parsed = 1;
     // New values: reorder as before (2 if unknown and not Baseline, which has no
     // B-frames), and a picture buffer just big enough for the references.
     info->new_reorder = info->had_restriction ? info->old_reorder : (profile == 66 ? 0 : 2);
     info->new_dpb = info->num_ref > info->new_reorder ? info->num_ref : info->new_reorder;
     if (info->new_dpb < 1) info->new_dpb = 1;
     if (info->new_dpb > 16) info->new_dpb = 16;
+    if (stills) { info->new_reorder = 0; info->new_dpb = 1; }
 #ifndef SPS_PATCH_FORCE   // (host tests rewrite every SPS)
-    if (info->had_restriction && info->old_dpb <= info->new_dpb) return 0;  // already small enough
+    if (!stills && info->had_restriction && info->old_dpb <= info->new_dpb) return 0;  // already small enough
 #endif
     // Write: the original bits up to the VUI flag, the VUI, the restriction, trailing bits.
     uint8_t wb[1100];
     SpsW w = { wb, sizeof(wb), 0, 0 };
     SpsR c = { rb, rn, 0, 0 };
-    for (uint32_t i = 0; i < cut; i++) spsw_u(&w, spsr_u(&c, 1), 1);
+    if (stills && rb[2] > 41) rb[2] = 41;            // level 4.2+ -> 4.1 (the highest the 3DS decoder is known to take)
+    if (stills) {                                    // 1 reference frame, gaps in frame_num allowed
+        for (uint32_t i = 0; i < ref_at; i++) spsw_u(&w, spsr_u(&c, 1), 1);
+        while (c.pos < ref_end) spsr_u(&c, 1);
+        spsw_ue(&w, 1); spsw_u(&w, 1, 1);
+    }
+    while (c.pos < cut) spsw_u(&w, spsr_u(&c, 1), 1);
     spsw_u(&w, 1, 1);                                // vui_parameters_present
     if (info->had_vui) { spsr_u(&c, 1); for (uint32_t i = 0; i < keep_vui_bits; i++) spsw_u(&w, spsr_u(&c, 1), 1); }
     else spsw_u(&w, 0, 8);                           // no aspect/overscan/signal/chroma/timing/hrd/hrd/pic_struct
@@ -147,6 +168,55 @@ static uint32_t sps_patch(const uint8_t* in, uint32_t len, uint8_t* out, uint32_
     while (w.pos & 7) spsw_u(&w, 0, 1);
     if (w.err || c.err) return 0;
     // Back to a NAL unit: start code, header byte, emulation prevention.
+    uint32_t on = 0, wn = w.pos / 8;
+    if (out_cap < sc + 1 + wn * 3 / 2 + 4) return 0;
+    memcpy(out, in, sc + 1); on = sc + 1;
+    zeros = 0;
+    for (uint32_t i = 0; i < wn; i++) {
+        if (zeros >= 2 && wb[i] <= 3) { out[on++] = 3; zeros = 0; }
+        out[on++] = wb[i];
+        zeros = wb[i] ? 0 : zeros + 1;
+    }
+    return on;
+}
+
+// Stills mode, the PPS half: keyframes need no reference lists or weighted prediction,
+// so the PPS asks for 1 default reference in each list and no weighting. (Bob Ross on
+// CH 12 has weighted prediction on and 3 default references; the decoder refused its
+// first frame even with the stills SPS.) Same Annex-B in/out rules as sps_patch.
+// Returns the new length, or 0 if the PPS can't be handled (feed the original).
+static uint32_t pps_patch_stills(const uint8_t* in, uint32_t len, uint8_t* out, uint32_t out_cap) {
+    uint32_t sc = (len > 4 && !in[0] && !in[1] && in[2] == 1) ? 3 : (len > 5 && !in[0] && !in[1] && !in[2] && in[3] == 1) ? 4 : 0;
+    if (!sc || (in[sc] & 0x1f) != 8 || len > 1024) return 0;
+    uint8_t rb[1024]; uint32_t rn = 0, zeros = 0;
+    for (uint32_t i = sc + 1; i < len; i++) {
+        if (zeros >= 2 && in[i] == 3) { zeros = 0; continue; }
+        zeros = in[i] ? 0 : zeros + 1;
+        rb[rn++] = in[i];
+    }
+    SpsR r = { rb, rn, 0, 0 };
+    spsr_ue(&r); spsr_ue(&r);                        // pps id, sps id
+    spsr_u(&r, 1); spsr_u(&r, 1);                    // entropy coding, bottom-field POC
+    if (spsr_ue(&r) != 0) return 0;                  // slice groups: not handled
+    uint32_t at = r.pos;                             // num_ref_idx_l0/l1, weighted_pred, weighted_bipred: rewritten
+    spsr_ue(&r); spsr_ue(&r); spsr_u(&r, 1); spsr_u(&r, 2);
+    uint32_t end = r.pos;
+    if (r.err) return 0;
+    // the rest (QP, flags, maybe 8x8 transform) is copied; find the stop bit at the very end
+    uint32_t total = rn * 8;
+    while (total > end && !((rb[(total - 1) >> 3] >> (7 - ((total - 1) & 7))) & 1)) total--;
+    if (total <= end) return 0;
+    total--;                                         // (the stop bit itself)
+    uint8_t wb[1100];
+    SpsW w = { wb, sizeof(wb), 0, 0 };
+    SpsR c = { rb, rn, 0, 0 };
+    while (c.pos < at) spsw_u(&w, spsr_u(&c, 1), 1);
+    spsw_ue(&w, 0); spsw_ue(&w, 0); spsw_u(&w, 0, 1); spsw_u(&w, 0, 2);
+    c.pos = end;
+    while (c.pos < total) spsw_u(&w, spsr_u(&c, 1), 1);
+    spsw_u(&w, 1, 1);
+    while (w.pos & 7) spsw_u(&w, 0, 1);
+    if (w.err || c.err) return 0;
     uint32_t on = 0, wn = w.pos / 8;
     if (out_cap < sc + 1 + wn * 3 / 2 + 4) return 0;
     memcpy(out, in, sc + 1); on = sc + 1;
