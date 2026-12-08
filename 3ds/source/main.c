@@ -12,7 +12,10 @@
 #include <unistd.h>   // gethostid (the console's IP; 0 = no network yet)
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <sys/stat.h>
+#include <malloc.h>   // mallinfo (the heap figures in the log)
+#include <3ds/allocator/mappable.h>
 
 #include "net.h"
 #include "player.h"
@@ -23,6 +26,61 @@
 #include "core/update.h"
 #include "screenshot.h"
 #include "core/captions.h"
+#include "link.h"
+#include "react_atlas.h"
+
+// ---- Memory split. libctru hands the "linear" heap - the memory the video decoder, its
+// frame slots and the GPU use - at most 32 MB and gives everything else to malloc. In the
+// New 3DS's 124 MB mode that left ~4 MB of linear memory free with ~88 MB of malloc heap
+// mostly idle, so HD tapes had to shuffle frame slots aside to fit. In that mode linear
+// now gets 40 MB (about 12 MB free) and malloc keeps the rest (~77 MB, still above the
+// schedule engine's 64 MB cap). Any smaller mode (Old 3DS, or a New 3DS started in 64 MB
+// mode) keeps libctru's own split, unchanged. This replaces libctru's weak
+// __system_allocateHeaps (same steps, only the sizes differ).
+#define BIG_MODE_MIN   (100u << 20)    // "124 MB mode": more than this is free at start
+#define BIG_LINEAR     (40u << 20)
+extern char* fake_heap_start;
+extern char* fake_heap_end;
+extern u32 __ctru_heap, __ctru_heap_size, __ctru_linear_heap, __ctru_linear_heap_size;
+void __system_allocateHeaps(void) {
+    Handle reslimit = 0;
+    if (R_FAILED(svcGetResourceLimit(&reslimit, CUR_PROCESS_HANDLE))) svcBreak(USERBREAK_PANIC);
+    s64 maxCommit = 0, currentCommit = 0;
+    ResourceLimitType t = RESLIMIT_COMMIT;
+    svcGetResourceLimitLimitValues(&maxCommit, reslimit, &t, 1);
+    svcGetResourceLimitCurrentValues(&currentCommit, reslimit, &t, 1);
+    svcCloseHandle(reslimit);
+    u32 remaining = (u32)(maxCommit - currentCommit) & ~0xFFF;
+    if (remaining > BIG_MODE_MIN) {
+        __ctru_linear_heap_size = BIG_LINEAR;
+        __ctru_heap_size = remaining - BIG_LINEAR;
+    } else {                                           // libctru's own rule
+        __ctru_linear_heap_size = (remaining / 2) & ~0xFFF;
+        __ctru_heap_size = remaining - __ctru_linear_heap_size;
+        if (__ctru_heap_size > (24u << 20)) {
+            __ctru_heap_size = 24u << 20;
+            __ctru_linear_heap_size = remaining - __ctru_heap_size;
+            if (__ctru_linear_heap_size > (32u << 20)) {
+                __ctru_linear_heap_size = 32u << 20;
+                __ctru_heap_size = remaining - __ctru_linear_heap_size;
+            }
+        }
+    }
+    u32 area = OS_HEAP_AREA_END - OS_HEAP_AREA_BEGIN;
+    if (__ctru_heap_size > area) { __ctru_linear_heap_size += __ctru_heap_size - area; __ctru_heap_size = area; }
+    if (R_FAILED(svcControlMemory(&__ctru_heap, OS_HEAP_AREA_BEGIN, 0x0, __ctru_heap_size, MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE)))
+        svcBreak(USERBREAK_PANIC);
+    if (R_FAILED(svcControlMemory(&__ctru_linear_heap, 0x0, 0x0, __ctru_linear_heap_size, MEMOP_ALLOC_LINEAR, MEMPERM_READ | MEMPERM_WRITE)))
+        svcBreak(USERBREAK_PANIC);
+    mappableInit(OS_MAP_AREA_BEGIN, OS_MAP_AREA_END);
+    fake_heap_start = (char*)__ctru_heap;
+    fake_heap_end = fake_heap_start + __ctru_heap_size;
+}
+static void log_mem(const char* when) {               // linear free + malloc heap in use, for the logs
+    struct mallinfo mi = mallinfo();
+    log_printf("mem: linear free %lu KB%s, heap %lu KB in use of %lu KB", (unsigned long)(linearSpaceFree() / 1024), when,
+               (unsigned long)(mi.uordblks / 1024), (unsigned long)(__ctru_heap_size / 1024));
+}
 
 #ifndef BUILD_ID
 #define BUILD_ID "dev"
@@ -90,6 +148,19 @@ static int   cfg_sfx = 1;           // button clicks, dial notches, channel-flip
 static int   cfg_reacts = 1;        // show reactions floating over the picture
 static int   cfg_vcrfont = 0;       // 1 = VCR-style fonts, 0 = the system font (the default)
 static int   cfg_captions = 0;      // captions from the tape's archive.org subtitle file (when it has one)
+static int   cfg_hdslides = 1;      // HD tapes that only fit as stills: show them (1) or sound only (0)
+// The top screen runs in its 800x240 mode (New 3DS / New 2DS XL): every top-screen
+// drawing keeps its 400x240 layout, stretched 2x across by the view transform, so the
+// GPU samples the tape at 800 points per line - twice the detail of a 640-wide tape
+// squeezed into 400. (The 3D slider isn't used, which this mode needs.)
+static bool top_wide;
+// citro2d keeps the 400x240 projection on an 800-wide top target, so the layout
+// needs no extra scaling: the GPU just rasterizes it at twice the horizontal detail.
+static void scene_top(C3D_RenderTarget* t) { C2D_SceneBegin(t); C2D_ViewReset(); }
+static void scene_bot(C3D_RenderTarget* t) { C2D_SceneBegin(t); C2D_ViewReset(); }
+static int   cfg_link = 0;          // TV remote: this 3DS controls SPELUNKR on a PC / Switch (link.c)
+static char  cfg_link_tok[48] = ""; // the host's pairing token (no code next time)
+static char  cfg_link_ip[40] = "";  // ...and where it was
 static int   cfg_dialtip = 0;       // the dial's "how groups work" tip has been seen
 static char  cfg_favs[800] = ",";   // favorite channels ",id,id,"
 static int   cfg_remote = 0;        // REMOTE tab look: 0 remote control, 1 rotary dial
@@ -99,6 +170,7 @@ static int   cfg_sleep_min = 0;     // sleep timer choice (not saved)
 static u64   sleep_at;              // when the sleep timer ends (0 = off)
 static char  prev_id[48];           // the channel before this one (B flips back)
 static bool  sleep_ended;           // the sleep timer stopped playback
+static bool  screens_dark;          // ...and turned both backlights off (any button or touch lights them again)
 static int   guide_view;            // 0 = what's on now, 1 = what's next
 static int   now_sel = -1;          // NOW tab: channel being previewed with Up/Down (-1 = the one playing)
 static int   cfg_autoscroll = 0;    // guide rolls by on its own, like the old cable guide channel
@@ -159,12 +231,76 @@ static void toggle_fav(const char* id) {
     if (at) memmove(at, at + strlen(k) - 1, strlen(at + strlen(k) - 1) + 1);       // remove ",id"
     else if (strlen(cfg_favs) + strlen(id) + 2 < sizeof(cfg_favs)) { strcat(cfg_favs, id); strcat(cfg_favs, ","); }
 }
+
+// ---- Favorite shows (the same rules as the Switch / PC app's favorites.c). Starring a
+// programme stars its show: "Star Trek: The Next Generation: The High Ground" stars "Star
+// Trek: The Next Generation", so every episode on any channel counts. favorites.txt.
+#define FAV_MAX 64
+#define FAV_FILE CONFIG_DIR "/favorites.txt"
+static char favs[FAV_MAX][120];
+static int nfav;
+static void fav_save(void) {
+    FILE* f = fopen(FAV_FILE, "w");
+    if (!f) return;
+    for (int i = 0; i < nfav; i++) fprintf(f, "%s\n", favs[i]);
+    fclose(f);
+}
+static void fav_init(void) {
+    nfav = 0;
+    FILE* f = fopen(FAV_FILE, "r");
+    if (!f) return;
+    char line[200];
+    while (nfav < FAV_MAX && fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (line[0]) snprintf(favs[nfav++], sizeof(favs[0]), "%s", line);
+    }
+    fclose(f);
+}
+// Show name: everything before the last ": " (episode titles come after it), else the whole title.
+static const char* fav_show_of(const char* title, char* out, int n) {
+    snprintf(out, (size_t)n, "%s", title ? title : "");
+    char* c = NULL;
+    for (char* p = out; (p = strstr(p, ": ")); p += 2) c = p;
+    if (c && c > out) *c = 0;
+    return out;
+}
+static bool fav_same(const char* a, const char* b) {
+    for (; *a && *b; a++, b++) if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
+    return !*a && !*b;
+}
+static int fav_find(const char* title) {
+    char show[120]; fav_show_of(title, show, sizeof(show));
+    if (!show[0]) return -1;
+    for (int i = 0; i < nfav; i++) {
+        if (fav_same(favs[i], show)) return i;
+        size_t k = strlen(favs[i]);                    // a starred show also matches its longer episode titles
+        if (k && !strncasecmp(title, favs[i], k) && title[k] == ':') return i;
+    }
+    return -1;
+}
+static bool fav_is(const char* title) { return title && title[0] && fav_find(title) >= 0; }
+static int fav_count(void) { return nfav; }
+static void fav_remove(int i) {
+    if (i < 0 || i >= nfav) return;
+    memmove(favs[i], favs[i + 1], (size_t)(nfav - i - 1) * sizeof(favs[0]));
+    nfav--;
+    fav_save();
+}
+static bool fav_toggle(const char* title) {          // returns the new state
+    int i = fav_find(title);
+    if (i >= 0) { fav_remove(i); return false; }
+    if (nfav >= FAV_MAX || !title || !title[0]) return false;
+    fav_show_of(title, favs[nfav], sizeof(favs[0]));
+    nfav++;
+    fav_save();
+    return true;
+}
 // Profiles: each has its own channel list. A normal profile lists the channels it
 // HIDES (new channels just appear); a kid profile lists the channels it ALLOWS (new
 // ones don't, until a grown-up adds them) and needs the PIN to switch away or edit.
 #define MAX_PROFILES 4
-typedef struct { char name[16]; int kid; char list[1600]; } UserProfile;
-static UserProfile profiles[MAX_PROFILES] = { { "Main", 0, "," } };
+typedef struct { char name[16]; int kid; char list[1600]; char favch[800]; } UserProfile;   // favch: favorite channels ",id,id,"
+static UserProfile profiles[MAX_PROFILES] = { { "Main", 0, ",", "," } };
 static int prof_n = 1, prof_cur = 0;
 static bool listed_in(const UserProfile* p, const char* id) {
     char k[56]; snprintf(k, sizeof(k), ",%s,", id);
@@ -179,6 +315,20 @@ static void list_set(UserProfile* p, const char* id, bool in) {          // add 
     char* at = strstr(p->list, k);
     if (in && !at && strlen(p->list) + strlen(id) + 2 < sizeof(p->list)) { if (!p->list[0]) strcpy(p->list, ","); strcat(p->list, id); strcat(p->list, ","); }
     if (!in && at) memmove(at, at + strlen(k) - 1, strlen(at + strlen(k) - 1) + 1);
+}
+static bool chan_fav(const char* id) {                  // a favorite channel of this profile (a star in the guide)
+    char k[56]; snprintf(k, sizeof(k), ",%s,", id);
+    return strstr(profiles[prof_cur].favch, k) != NULL;
+}
+static bool chan_fav_toggle(const char* id) {           // returns the new state
+    UserProfile* p = &profiles[prof_cur];
+    char k[56]; snprintf(k, sizeof(k), ",%s,", id);
+    char* at = strstr(p->favch, k);
+    if (at) { memmove(at, at + strlen(k) - 1, strlen(at + strlen(k) - 1) + 1); return false; }
+    if (strlen(p->favch) + strlen(id) + 2 >= sizeof(p->favch)) return false;
+    if (!p->favch[0]) strcpy(p->favch, ",");
+    strcat(p->favch, id); strcat(p->favch, ",");
+    return true;
 }
 static bool kid_allowed(const char* id) {
     return channel_visible(id);
@@ -271,6 +421,10 @@ static void config_load(void) {
         else if (!strncmp(line, "reacts=", 7)) cfg_reacts = atoi(line + 7);
         else if (!strncmp(line, "vcrfont2=", 9)) cfg_vcrfont = atoi(line + 9);   // (new name: Classic became the default)
         else if (!strncmp(line, "caps=", 5)) cfg_captions = atoi(line + 5);
+        else if (!strncmp(line, "hdslides=", 9)) cfg_hdslides = atoi(line + 9);
+        else if (!strncmp(line, "link=", 5)) cfg_link = atoi(line + 5);
+        else if (!strncmp(line, "linktok=", 8)) snprintf(cfg_link_tok, sizeof(cfg_link_tok), "%s", line + 8);
+        else if (!strncmp(line, "linkip=", 7)) snprintf(cfg_link_ip, sizeof(cfg_link_ip), "%s", line + 7);
         else if (!strncmp(line, "dialtip2=", 9)) cfg_dialtip = atoi(line + 9);   // (new name: show the fixed tip once more)
         else if (!strncmp(line, "autoscroll=", 11)) cfg_autoscroll = atoi(line + 11);
         else if (!strncmp(line, "stvol=", 6)) cfg_stvol = atoi(line + 6);
@@ -281,6 +435,8 @@ static void config_load(void) {
         else if (!strncmp(line, "kidlist=", 8)) snprintf(cfg_kidlist, sizeof(cfg_kidlist), "%s", line + 8);
         else if (!strncmp(line, "prof_n=", 7)) { prof_n = atoi(line + 7); if (prof_n < 1) prof_n = 1; if (prof_n > MAX_PROFILES) prof_n = MAX_PROFILES; saw_profiles = true; }
         else if (!strncmp(line, "prof_cur=", 9)) prof_cur = atoi(line + 9);
+        else if (!strncmp(line, "favch", 5) && line[5] >= '0' && line[5] < '0' + MAX_PROFILES && line[6] == '=')
+            snprintf(profiles[line[5] - '0'].favch, sizeof(profiles[0].favch), "%s", line + 7);
         else if (!strncmp(line, "prof", 4) && line[4] >= '0' && line[4] < '0' + MAX_PROFILES && line[5] == '=') {
             UserProfile* pr = &profiles[line[4] - '0'];
             char* a = line + 6; char* b1 = strchr(a, '|'); char* b2 = b1 ? strchr(b1 + 1, '|') : NULL;
@@ -304,8 +460,9 @@ static void config_save(void) {
     FILE* f = fopen(CONFIG_PATH, "w");
     if (!f) return;
     fprintf(f, "server=%s:%d\nname=%s\nlast=%s\nmode=%s\nvolume=%.2f\navsync=%d\nbottom=%d\ntop=%d\nautovol=%d\nmuzak=%d\nstatic=%d\nstats=%d\nconns=%d\nkids=%d\nkidpin=%s\nkidlist=%s\nmzvol=%d\nstvol=%d\nfavs=%s\nremote=%d\ntips=%d\nbright=%d\nsfx=%d\nautoscroll=%d\n", cfg_host, cfg_port, cfg_name, cfg_last, cfg_mode == 1 ? "server" : "direct", cfg_volume, cfg_av_offset, cfg_bottom, cfg_top, cfg_autovol, cfg_muzak, cfg_static, cfg_stats, cfg_dual + 1, cfg_kids, cfg_kidpin, cfg_kidlist, cfg_mzvol, cfg_stvol, cfg_favs, cfg_remote, cfg_tips, cfg_bright, cfg_sfx, cfg_autoscroll);
-    fprintf(f, "prof_n=%d\nprof_cur=%d\nreacts=%d\ndialtip2=%d\nvcrfont2=%d\ncaps=%d\n", prof_n, prof_cur, cfg_reacts, cfg_dialtip, cfg_vcrfont, cfg_captions);
+    fprintf(f, "prof_n=%d\nprof_cur=%d\nreacts=%d\ndialtip2=%d\nvcrfont2=%d\ncaps=%d\nhdslides=%d\nlink=%d\nlinktok=%s\nlinkip=%s\n", prof_n, prof_cur, cfg_reacts, cfg_dialtip, cfg_vcrfont, cfg_captions, cfg_hdslides, cfg_link, cfg_link_tok, cfg_link_ip);
     for (int i = 0; i < prof_n; i++) fprintf(f, "prof%d=%d|%s|%s\n", i, profiles[i].kid, profiles[i].name, profiles[i].list);
+    for (int i = 0; i < prof_n; i++) if (strlen(profiles[i].favch) > 1) fprintf(f, "favch%d=%s\n", i, profiles[i].favch);
     fclose(f);
 }
 
@@ -333,6 +490,8 @@ static bool ask_server(void) {
 // Background worker: guide + chat over HTTP, so the UI never blocks.
 
 static LightLock dlock;
+// TV remote: facts about what the TV is showing (worker fills them, the top screen shows them).
+static char fact_key[200], fact_desc[160], fact_text[700], fact_src[24];
 static volatile int app_quit;
 static Thread react_thread;
 static volatile int bg_pause, worker_idle, react_idle;   // background threads step aside for the HOME Menu
@@ -766,6 +925,106 @@ static u64 upd_seen_at;                                 // when the update bulle
 static bool upd_is_cia(void) { return !envIsHomebrew(); }   // (the .3dsx can't install itself)
 // Captions: the item's file list from archive.org, the subtitle file that goes with
 // this video (if there is one), parsed into cap_set. 0 = done (found or not), -1 = network trouble.
+// A JSON string value by key (first match), unescaped to UTF-8. Small and forgiving: enough
+// for Wikipedia's summary and archive.org's metadata.
+static bool json_str(const char* js, const char* key, char* out, size_t n) {
+    char pat[48];
+    snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+    const char* p = js ? strstr(js, pat) : NULL;
+    if (!p || n < 8) return false;
+    p += strlen(pat);
+    size_t o = 0;
+    while (*p && *p != '"' && o + 5 < n) {
+        if (*p != '\\') { out[o++] = *p++; continue; }
+        char c = p[1];
+        if (!c) break;
+        p += 2;
+        if (c == 'n' || c == 't' || c == 'r') out[o++] = ' ';
+        else if (c == 'u') {
+            unsigned cp = 0; int k = 0;
+            for (; k < 4 && isxdigit((unsigned char)p[k]); k++) cp = cp * 16 + (unsigned)(isdigit((unsigned char)p[k]) ? p[k] - '0' : (tolower((unsigned char)p[k]) - 'a' + 10));
+            p += k;
+            if (cp >= 0xD800 && cp <= 0xDFFF) { if (p[0] == '\\' && p[1] == 'u') p += 6; continue; }   // (emoji etc.: dropped)
+            if (cp < 0x80) out[o++] = (char)cp;
+            else if (cp < 0x800) { out[o++] = (char)(0xC0 | (cp >> 6)); out[o++] = (char)(0x80 | (cp & 63)); }
+            else { out[o++] = (char)(0xE0 | (cp >> 12)); out[o++] = (char)(0x80 | ((cp >> 6) & 63)); out[o++] = (char)(0x80 | (cp & 63)); }
+        } else out[o++] = c;                            // \" \\ \/
+    }
+    out[o] = 0;
+    return o > 0;
+}
+// Drops HTML tags and squeezes spaces (archive.org descriptions are often HTML).
+static void strip_html(char* s) {
+    char* w = s; bool tag = false, sp = true;
+    for (char* r = s; *r; r++) {
+        if (*r == '<') { tag = true; continue; }
+        if (tag) { if (*r == '>') { tag = false; if (!sp) { *w++ = ' '; sp = true; } } continue; }
+        bool space = *r == ' ' || *r == '\n' || *r == '\r' || *r == '\t';
+        if (space) { if (!sp) { *w++ = ' '; sp = true; } continue; }
+        *w++ = *r; sp = false;
+    }
+    while (w > s && w[-1] == ' ') w--;
+    *w = 0;
+}
+static void url_title(char* out, size_t n, const char* t) {   // a Wikipedia page name in a URL
+    static const char* HEX = "0123456789ABCDEF";
+    size_t o = 0;
+    for (const unsigned char* c = (const unsigned char*)t; *c && o + 4 < n; c++) {
+        if (*c == ' ') out[o++] = '_';
+        else if (isalnum(*c) || strchr("-_.~()',!", *c)) out[o++] = (char)*c;
+        else { out[o++] = '%'; out[o++] = HEX[*c >> 4]; out[o++] = HEX[*c & 15]; }
+    }
+    out[o] = 0;
+}
+// Facts about a show: Wikipedia's summary (film by year first, then the title, then the series
+// name before a colon), else the tape's own archive.org description. Returns how many requests.
+static int facts_fetch(Http* h, const LinkNow* ln, char* desc, size_t dn, char* text, size_t tn, char* src, size_t sn) {
+    char base[160];
+    snprintf(base, sizeof(base), "%s", ln->title);
+    char* par = strrchr(base, '(');                      // "Heroes of Wrestling (Oct. '99)" -> "Heroes of Wrestling"
+    if (par && par > base + 2) { par[-1] == ' ' ? (par[-1] = 0) : (*par = 0); }
+    char tries[3][200]; int nt = 0;
+    if (ln->year[0] && strlen(ln->year) == 4) snprintf(tries[nt++], sizeof(tries[0]), "%s (%s film)", base, ln->year);
+    snprintf(tries[nt++], sizeof(tries[0]), "%s", base);
+    char* colon = strstr(base, ": ");
+    if (colon) { *colon = 0; snprintf(tries[nt++], sizeof(tries[0]), "%s", base); }
+    int req = 0;
+    for (int i = 0; i < nt; i++) {
+        char t[400], url[480];
+        url_title(t, sizeof(t), tries[i]);
+        snprintf(url, sizeof(url), "https://en.wikipedia.org/api/rest_v1/page/summary/%s", t);
+        char* body = NULL; size_t len = 0;
+        int st = http_get(h, url, &body, &len, 256u << 10);
+        req++;
+        bool ok = st == 200 && body && !strstr(body, "\"type\":\"disambiguation\"") && json_str(body, "extract", text, tn);
+        if (ok) {
+            if (!json_str(body, "description", desc, dn)) desc[0] = 0;
+            snprintf(src, sn, "Wikipedia");
+            log_printf("facts: \"%s\" from Wikipedia (%u KB)", tries[i], (unsigned)(len / 1024));
+        }
+        free(body);
+        if (ok) return req;
+    }
+    if (ln->archive_id[0]) {
+        char url[300];
+        snprintf(url, sizeof(url), "https://archive.org/metadata/%s/metadata", ln->archive_id);
+        char* body = NULL; size_t len = 0;
+        int st = http_get(h, url, &body, &len, 512u << 10);
+        req++;
+        static char big[4000];
+        if (st == 200 && json_str(body, "description", big, sizeof(big))) {
+            strip_html(big);
+            snprintf(text, tn, "%s", big);
+            desc[0] = 0;
+            snprintf(src, sn, "archive.org");
+            log_printf("facts: \"%s\" from archive.org", ln->title);
+        }
+        free(body);
+    }
+    if (!text[0]) log_printf("facts: nothing found for \"%s\"", ln->title);
+    return req;
+}
+
 static int captions_fetch(Http* h, const char* url) {
     char id[200], file[500];
     if (caps_split_url(url, id, sizeof(id), file, sizeof(file))) return 0;   // not an archive.org tape
@@ -1009,6 +1268,30 @@ static void direct_worker(void) {
                 free(lines); free(body); free(url);
             }
         }
+        // TV remote: facts about what the TV is showing, once per title.
+        if (link_active()) {
+            static unsigned fact_seq = 0xFFFFFFFF;
+            LinkNow ln;
+            if (link_now(&ln) && ln.seq != fact_seq) {
+                fact_seq = ln.seq;
+                char key[200];
+                snprintf(key, sizeof(key), "%s|%s", ln.title, ln.year);
+                LightLock_Lock(&dlock);
+                bool same = !strcmp(key, fact_key);
+                LightLock_Unlock(&dlock);
+                if (!same) {
+                    static char d[160], x[700], src[24];
+                    d[0] = x[0] = src[0] = 0;
+                    if (ln.title[0] && strcmp(ln.kind, "break")) facts_fetch(h, &ln, d, sizeof(d), x, sizeof(x), src, sizeof(src));
+                    LightLock_Lock(&dlock);
+                    snprintf(fact_key, sizeof(fact_key), "%s", key);
+                    snprintf(fact_desc, sizeof(fact_desc), "%s", d);
+                    snprintf(fact_text, sizeof(fact_text), "%s", x);
+                    snprintf(fact_src, sizeof(fact_src), "%s", src);
+                    LightLock_Unlock(&dlock);
+                }
+            }
+        }
         if (!player_network_free() && guide_loaded) {
             // Wi-Fi is busy with the tape, but rows whose schedules are on the SD card need no network.
             if (!player_busy() && refresh_row(spk, true)) continue;
@@ -1234,7 +1517,12 @@ static void rect(float x, float y, float w, float h, u32 c) { C2D_DrawRectSolid(
 
 enum { TAB_GUIDE, TAB_NOW, TAB_CHAT, TAB_REMOTE, TAB_STATS, TAB_MAX };
 static const char* TAB_NAMES[TAB_MAX] = { "GUIDE", "NOW", "CHAT", "REMOTE", "STATS" };
-#define TAB_COUNT (cfg_stats ? 5 : 4)     // the STATS tab appears when switched on in Settings
+// The fifth tab: STATS when switched on in Settings, or TV (the PC / Switch's sets and
+// rooms) while this 3DS is a TV remote.
+#define TAB_COUNT ((cfg_stats || link_active()) ? 5 : 4)
+#define TAB_IS_TV (tab == TAB_STATS && link_active())
+static const char* tab_name(int i) { return i == TAB_STATS && link_active() ? "TV" : TAB_NAMES[i]; }
+static int tv_sel = -1, tv_scroll;          // TV tab: the highlighted set / room, and the list's scroll
 
 static int tab = TAB_GUIDE;
 static int tuned = -1;        // channel actually streaming
@@ -1254,6 +1542,12 @@ static float guide_frac;          // sub-row offset while dragging (smooth touch
 static Channel* chan_at(int i) { return (i >= 0 && i < guide_n) ? &guide[i] : NULL; }
 
 static u64 server_now(void) { return guide_server_ms + (osGetTime() - guide_fetched_at); }
+// A spelunkr (server) time as the 3DS's local clock time, e.g. "9:15p".
+static void clock_str(u64 server_ms, char* out, size_t n) {
+    s64 loc = (s64)server_ms - ((s64)server_now() - (s64)unix_ms_local());
+    int mins = (int)((loc / 60000) % 1440); if (mins < 0) mins += 1440;
+    snprintf(out, n, "%d:%02d%c", (mins / 60) % 12 ? (mins / 60) % 12 : 12, mins % 60, mins < 720 ? 'a' : 'p');
+}
 
 // Moves the guide highlight. Tuning is a separate action (A, or tap the
 // highlighted row again), so you can browse without changing channels.
@@ -1370,7 +1664,7 @@ int tuner_index_large(void);        // (core/tuner.c: the tape being opened has 
 static void tune_now(int i) {
     dial_resync = 1;
     tune_t0 = osGetTime();
-    log_printf("mem: linear free %lu KB", (unsigned long)(linearSpaceFree() / 1024));   // (video frames need this)
+    log_mem("");                                       // (video frames need the linear memory)
     if (ctl_locked && i != tuned) {
         snprintf(toast, sizeof(toast), "Controls locked - L + R + Y to unlock");
         toast_until = osGetTime() + 1800;
@@ -1391,7 +1685,8 @@ static void tune_now(int i) {
     sfx_play(SFX_FLIP);                                // the channel-flip sound, everywhere
     surf_until = osGetTime() + 420;
     log_printf("ui: tune %s", id);
-    if (cfg_mode == 0) player_tune_direct(id);
+    if (link_active()) link_tune(id);                  // TV remote: the PC / Switch changes channel, not this 3DS
+    else if (cfg_mode == 0) player_tune_direct(id);
     else player_tune(cfg_host, cfg_port, id);
     chat_set_channel(id);
     snprintf(cfg_last, sizeof(cfg_last), "%s", id);
@@ -1413,9 +1708,56 @@ static int reaction_index(const char* e) {
     return -1;
 }
 
-// Little drawn icons for spelunkr's reactions (the 3DS font has no emoji).
+// Twemoji reaction art (react_atlas.h, CC-BY 4.0): one 256x32 RGBA8 texture (32 KB),
+// the same look as SPELUNKR on PC / Switch. Each icon is one image, so it fades as one.
+static C3D_Tex react_tex;
+static bool react_tex_ok;
+static int b64_val(char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    return c == '+' ? 62 : c == '/' ? 63 : -1;
+}
+static void react_atlas_load(void) {
+    const u32 W = REACT_ATLAS_W, H = REACT_ATLAS_H;
+    if (!C3D_TexInit(&react_tex, W, H, GPU_RGBA8)) { log_printf("reactions: no memory for the emoji art - drawn icons"); return; }
+    u32* dst = (u32*)react_tex.data;
+    u32 acc = 0, n = 0; int bits = 0, k = 0; u8 px[4];
+    for (const char* c = REACT_ATLAS_B64; *c && n < W * H; c++) {
+        int v = b64_val(*c);
+        if (v < 0) continue;
+        acc = (acc << 6) | (u32)v; bits += 6;
+        if (bits < 8) continue;
+        bits -= 8;
+        px[k++] = (u8)(acc >> bits);
+        if (k < 4) continue;
+        k = 0;
+        u32 x = n % W, y = n / W;                       // (same layout as the video frames: row 0 = top, t = 1.0)
+        u32 tile = ((y >> 3) * (W >> 3) + (x >> 3)) << 6;
+        u32 m = (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) | ((y & 2) << 2) | ((x & 4) << 2) | ((y & 4) << 3);
+        dst[tile + m] = (u32)px[0] | ((u32)px[1] << 8) | ((u32)px[2] << 16) | ((u32)px[3] << 24);   // (A,B,G,R bytes = 0xRRGGBBAA)
+        n++;
+    }
+    if (n != W * H) { log_printf("reactions: emoji art is short (%lu of %lu pixels) - drawn icons", (unsigned long)n, (unsigned long)(W * H)); C3D_TexDelete(&react_tex); return; }
+    C3D_TexFlush(&react_tex);
+    C3D_TexSetFilter(&react_tex, GPU_LINEAR, GPU_LINEAR);
+    react_tex_ok = true;
+    log_printf("reactions: emoji art loaded (%lux%lu)", (unsigned long)W, (unsigned long)H);
+}
+
+// Spelunkr's reactions: Twemoji when loaded, else little drawn icons.
 // r = radius; a = alpha (fading overlay).
 static void draw_react_icon(int which, float cx, float cy, float r, u8 a) {
+    if (react_tex_ok && which >= 0 && which < 7) {
+        Tex3DS_SubTexture sub = { REACT_ICON, REACT_ICON, which * (float)REACT_ICON / REACT_ATLAS_W, 1.0f,
+                                  (which + 1) * (float)REACT_ICON / REACT_ATLAS_W, 0.0f };
+        C2D_Image img = { &react_tex, &sub };
+        C2D_ImageTint tint;
+        C2D_AlphaImageTint(&tint, a / 255.0f);
+        float k = 2.2f * r / REACT_ICON;                 // (a touch bigger than the drawn circle: Twemoji has margins)
+        C2D_DrawImageAt(img, cx - REACT_ICON * k / 2, cy - REACT_ICON * k / 2, 0.5f, &tint, k, k);
+        return;
+    }
     u32 face = C2D_Color32(0xFF, 0xD2, 0x3C, a), ink = C2D_Color32(0x3A, 0x22, 0x08, a);
     u32 white = C2D_Color32(0xF2, 0xF2, 0xEE, a), dark = C2D_Color32(0x22, 0x22, 0x2A, a);
     float e = r * 0.32f;                                     // eye offset
@@ -1575,7 +1917,9 @@ static void draw_captions(float bottom) {
     zlayer = z;
 }
 
+static void draw_link_card(void);
 static void draw_top(void) {
+    if (link_active()) { draw_link_card(); return; }
     PlayerState st = player_state();
     const ProgramInfo* pi = player_program();
     const CardSet* cs = player_cards();
@@ -1813,7 +2157,7 @@ static void draw_tabs(void) {
     for (int i = 0; i < TAB_COUNT; i++) {
         float x = i * (320.0f / TAB_COUNT);
         if (i == tab) rect(x, 22, 320.0f / TAB_COUNT, 4, COL_ACCENT);
-        text(x + 160.0f / TAB_COUNT, 5, TAB_COUNT > 4 ? 0.44f : 0.5f, i == tab ? COL_ACCENT : COL_DIM, C2D_AlignCenter, 0, "%s", TAB_NAMES[i]);
+        text(x + 160.0f / TAB_COUNT, 5, TAB_COUNT > 4 ? 0.44f : 0.5f, i == tab ? COL_ACCENT : COL_DIM, C2D_AlignCenter, 0, "%s", tab_name(i));
     }
 }
 
@@ -1867,7 +2211,8 @@ static void draw_guide(void) {
         rect(0, y, 320, ROW_H - 2, i == focus ? COL_ROW : COL_PANEL);
         rect(0, y, 5, ROW_H - 2, ch->color);
         text(12, y + 6, 0.75f, i == tuned ? COL_ACCENT : COL_TEXT, 0, 0, "%s", ch->dial);
-        bool fav = is_fav(ch->id);
+        if (i == tuned) rect(12, y + 30, 32, 2, COL_ACCENT);         // the channel that's on
+        bool fav = chan_fav(ch->id);
         text(52, y + 3, 0.5f, COL_TEXT, 0, 0, "%s%s", fav ? "\xE2\x98\x85 " : "", fit(ch->name, fav ? 23 : 26));
         if (guide_view == 0) {
             // (an end time in the past or more than a day away is a bad value: show nothing)
@@ -1876,7 +2221,8 @@ static void draw_guide(void) {
             if (mins >= 0) snprintf(left, sizeof(left), "  %dm", mins);
             if (ch->watching > 0) text(314, y + 3, 0.42f, COL_DIM, C2D_AlignRight, 0, "%d watching%s", ch->watching, left);
             else if (mins >= 0) text(314, y + 3, 0.42f, COL_DIM, C2D_AlignRight, 0, "%dm left", mins);
-            text(52, y + 19, 0.45f, COL_DIM, 0, 0, "%s", fit(ch->now, 40));
+            bool fs = fav_is(ch->now);                       // a favorite show: starred in gold
+            text(52, y + 19, 0.45f, fs ? COL_ACCENT : COL_DIM, 0, 0, "%s%s", fs ? "\xE2\x98\x85 " : "", fit(ch->now, fs ? 38 : 40));
         } else {
             char at[24] = "next";
             if (ch->next_at > now) {
@@ -1885,7 +2231,8 @@ static void draw_guide(void) {
                 snprintf(at, sizeof(at), "at %d:%02d%c", (mins / 60) % 12 ? (mins / 60) % 12 : 12, mins % 60, mins < 720 ? 'a' : 'p');
             }
             text(314, y + 3, 0.42f, COL_ACCENT, C2D_AlignRight, 0, "%s", at);
-            text(52, y + 19, 0.45f, COL_DIM, 0, 0, "%s", ch->next[0] ? fit(ch->next, 40) : "-");
+            bool fs = ch->next[0] && fav_is(ch->next);
+            text(52, y + 19, 0.45f, fs ? COL_ACCENT : COL_DIM, 0, 0, "%s%s", fs ? "\xE2\x98\x85 " : "", ch->next[0] ? fit(ch->next, fs ? 38 : 40) : "-");
         }
     }
     zlayer = 0.3f;                                       // bars above the list
@@ -1894,7 +2241,7 @@ static void draw_guide(void) {
     rect(guide_view ? 40 : 4, 220, 36, 17, COL_ACCENT);
     text(22, 222, 0.38f, guide_view ? COL_DIM : COL_BG, C2D_AlignCenter, 0, "NOW");
     text(58, 222, 0.38f, guide_view ? COL_BG : COL_DIM, C2D_AlignCenter, 0, "NEXT");
-    text(172, 222, 0.34f, COL_DIM, C2D_AlignCenter, 0, "A watch  X hide  B last  Y pause");
+    text(172, 222, 0.34f, COL_DIM, C2D_AlignCenter, 0, "A watch  X fav/hide  B last  Y pause");
     rect(262, 220, 54, 17, COL_ROW);                     // REFRESH: reload the whole guide now
     text(289, 222, 0.36f, COL_ACCENT, C2D_AlignCenter, 0, "REFRESH");
     draw_tabs();
@@ -1941,11 +2288,19 @@ static void draw_now(void) {
     const char* year = pi ? pi->year : ch->year;
     text(10, 64, 0.55f, COL_TEXT, C2D_WordWrap, 300, "%s%s%s%s", fit(title, 80), *year ? " (" : "", year, *year ? ")" : "");
     if (pi && pi->dur_ms > 0) {
+        // The bar is the whole program, not just the part since tuning in: into_ms is
+        // how far into the program it already was when this channel started playing.
         u32 el = player_clock_ms() - pi->start_pts;
-        float frac = el >= pi->dur_ms ? 1.0f : el / (float)pi->dur_ms;
+        if (el > pi->dur_ms) el = pi->dur_ms;
+        u32 total = pi->into_ms + pi->dur_ms, at = pi->into_ms + el;
+        float frac = total ? at / (float)total : 0.0f;
         rect(10, 101, 300, 5, COL_ROW);
         rect(10, 101, 300 * frac, 5, COL_ACCENT);
-        text(310, 107, 0.4f, COL_DIM, C2D_AlignRight, 0, "%lu min left", (unsigned long)((pi->dur_ms - (el < pi->dur_ms ? el : pi->dur_ms)) / 60000));
+        u64 sn = server_now();
+        char ends[24] = "";
+        if (ch->end_ms > sn && ch->end_ms - sn < 24ULL * 3600 * 1000) { char c[16]; clock_str(ch->end_ms, c, sizeof(c)); snprintf(ends, sizeof(ends), " - ends %s", c); }
+        text(310, 107, 0.4f, COL_DIM, C2D_AlignRight, 0, "%lu of %lu min%s", (unsigned long)(at / 60000),
+             (unsigned long)((total + 30000) / 60000), ends);
     }
     if (cfg_mode == 0 && !preview) {
         double kbs; u16 w, h; bool vok; u32 buf;
@@ -2026,7 +2381,7 @@ static void draw_stats(void) {
 static void draw_chat(void) {
     if (cfg_mode == 0) {                             // react to this moment of the tape
         const ProgramInfo* rp = player_program();
-        bool can = rp && rp->video_key[0];
+        bool can = link_active() ? link_opt_can_react() : (rp && rp->video_key[0]);
         for (int i = 0; i < 7; i++) {
             float x = 6 + i * 44.5f;
             bool lit = react_flash == i && osGetTime() < react_flash_until;
@@ -2115,6 +2470,12 @@ static void last_channel(void) {
     else { snprintf(toast, sizeof(toast), "No previous channel yet"); toast_until = osGetTime() + 1500; }
 }
 static void volume_step(int d) {
+    if (link_active()) {                                // TV remote: the TV's volume
+        link_cmd("VOL", d > 0 ? "+1" : "-1");
+        snprintf(toast, sizeof(toast), "TV volume %s", d > 0 ? "up" : "down");
+        toast_until = osGetTime() + 1200;
+        return;
+    }
     if (muted) { muted = false; }
     cfg_volume += d * 0.5f;
     if (cfg_volume < 1.0f) cfg_volume = 1.0f;
@@ -2124,6 +2485,13 @@ static void volume_step(int d) {
     save_at = osGetTime() + 2000;
 }
 static void mute_toggle(void) {
+    if (link_active()) {
+        bool m = !link_host_muted();
+        link_cmd("MUTE", m ? "1" : "0");
+        snprintf(toast, sizeof(toast), m ? "TV muted" : "TV sound on");
+        toast_until = osGetTime() + 1500;
+        return;
+    }
     muted = !muted;
     player_set_volume(muted ? 0.0f : cfg_volume);
     snprintf(toast, sizeof(toast), muted ? "Muted" : "Sound on");
@@ -2223,6 +2591,13 @@ static void rc_press(int id) {
     case RC_VOLDN: volume_step(-1); break;
     case RC_SPELUNK: spelunk(); break;
     case RC_FAV: // CC: captions on/off (profiles stay in Settings > APP > Profile)
+        if (link_active()) {                          // TV remote: the TV's captions
+            bool on = !link_opt_captions();
+            link_cmd("CC", on ? "1" : "0");
+            snprintf(toast, sizeof(toast), "TV captions %s", on ? "on" : "off");
+            toast_until = osGetTime() + 1500;
+            break;
+        }
         cfg_captions = !cfg_captions;
         log_printf("settings: captions %s (remote)", cfg_captions ? "on" : "off");
         snprintf(toast, sizeof(toast), "Captions %s", cfg_captions ? "on" : "off");
@@ -2495,7 +2870,171 @@ static void remote_tick(void) {
     }
 }
 
+// ---- TV remote (link.c): the 3DS drives SPELUNKR on a PC / Switch
+static bool ask_code(const char* hint, char* out) {    // the 4-digit pairing code (shown, unlike the kid PIN)
+    SwkbdState kb;
+    swkbdInit(&kb, SWKBD_TYPE_NUMPAD, 2, 4);
+    swkbdSetHintText(&kb, hint);
+    swkbdSetValidation(&kb, SWKBD_FIXEDLEN, 0, 0);
+    char buf[8] = { 0 };
+    if (swkbdInputText(&kb, buf, sizeof(buf)) != SWKBD_BUTTON_CONFIRM || strlen(buf) != 4) return false;
+    snprintf(out, 8, "%s", buf);
+    return true;
+}
+// The TV asked for the pairing code: open the number pad right away (also from inside
+// Settings, where the main loop - and so link_tick - isn't running).
+static void link_code_check(void) {
+    if (!link_code_wanted()) return;
+    char c[8];
+    if (ask_code("Type the 4-digit code shown on the TV", c)) link_send_code(c);
+    else { cfg_link = 0; link_enable(false); save_at = osGetTime() + 500; }   // cancelled: remote off
+}
+static void link_tick(void) {
+    static bool was;
+    bool on = link_active();
+    if (on && !was) {                                   // linked: this 3DS stops playing and becomes the remote
+        player_stop();
+        snprintf(toast, sizeof(toast), "TV remote: %s", link_host_name());
+        toast_until = osGetTime() + 2500;
+    }
+    if (!on && was) {
+        if (!cfg_link && tuned >= 0) tune_now(tuned);  // turned off: watch here again
+        else { snprintf(toast, sizeof(toast), "Lost the TV - looking for it"); toast_until = osGetTime() + 2500; }
+    }
+    was = on;
+    char hc[64];
+    if (link_take_channel(hc, sizeof(hc))) {            // the TV's channel (changed from either side)
+        LightLock_Lock(&dlock);
+        int i = chan_index(hc);
+        if (i >= 0) { tuned = cursor = i; snprintf(tuned_id, sizeof(tuned_id), "%s", hc); }
+        LightLock_Unlock(&dlock);
+        if (i >= 0) {
+            dial_resync = 1;
+            chat_set_channel(hc);
+            snprintf(cfg_last, sizeof(cfg_last), "%s", hc);
+            osd_until = osGetTime() + OSD_MS;
+        }
+    }
+    if (link_take_saved(cfg_link_tok, sizeof(cfg_link_tok), cfg_link_ip, sizeof(cfg_link_ip))) save_at = osGetTime() + 500;
+    link_code_check();
+    if (!on && tab == TAB_STATS && !cfg_stats) tab = TAB_NOW;   // (the TV tab went away)
+}
+// Top screen while linked: what the TV is showing (the host's NOW, else this 3DS's guide),
+// a progress bar, and facts about the show (Wikipedia / archive.org), slowly scrolling.
+static void draw_link_card(void) {
+    rect(0, 0, 400, 240, COL_BG);
+    LinkNow ln; bool have = link_now(&ln);
+    Channel* ch = chan_at(tuned);
+    rect(0, 0, 400, 22, COL_PANEL);
+    text(8, 3, 0.45f, COL_ACCENT, 0, 0, "TV REMOTE");
+    int v = link_host_volume();
+    char st[64] = "";
+    if (v >= 0) snprintf(st, sizeof(st), "%s - vol %d%s%s", link_host_name(), v, link_host_muted() ? " - muted" : "", link_host_paused() ? " - paused" : "");
+    else snprintf(st, sizeof(st), "%s", link_host_name());
+    text(392, 4, 0.42f, COL_DIM, C2D_AlignRight, 0, "%s", st);
+    const char* chname = have && ln.chan_name[0] ? ln.chan_name : ch ? ch->name : "";
+    bool brk = have && !strcmp(ln.kind, "break");
+    const char* title = brk ? "Station break" : have && ln.title[0] ? ln.title : ch ? ch->now : "";
+    const char* year = have && !brk ? ln.year : ch ? ch->year : "";
+    if (ch) rect(0, 22, 400, 3, ch->color);
+    rtext(10, 30, 0.7f, COL_ACCENT, 0, 0, "%s%s%s", ch ? ch->dial : "", ch ? "  " : "", chname);
+    text(10, 58, 0.62f, COL_TEXT, C2D_WordWrap, 380, "%s%s%s%s", fit(title, 90), year[0] ? " (" : "", year, year[0] ? ")" : "");
+    // progress: the schedule's start and end from NOW (else the guide's end time)
+    u64 sn = server_now();
+    if (have && ln.end_ms > ln.start_ms && ln.start_ms > 0) {
+        double f = (double)((s64)sn - ln.start_ms) / (double)(ln.end_ms - ln.start_ms);
+        if (f < 0) f = 0;
+        if (f > 1) f = 1;
+        rect(10, 100, 380, 5, COL_ROW);
+        rect(10, 100, (float)(380 * f), 5, COL_ACCENT);
+        char a[16], b[16];
+        clock_str((u64)ln.start_ms, a, sizeof(a)); clock_str((u64)ln.end_ms, b, sizeof(b));
+        text(10, 106, 0.4f, COL_DIM, 0, 0, "%s", a);
+        text(390, 106, 0.4f, COL_DIM, C2D_AlignRight, 0, "%s - %d min left", b, (int)(((s64)ln.end_ms - (s64)sn) / 60000 + 1 > 0 ? ((s64)ln.end_ms - (s64)sn) / 60000 + 1 : 0));
+    }
+    // facts (or, in a break, what's next)
+    char d[160], x[700], src[24];                  // (draw_top runs with dlock already held: never take it twice)
+    snprintf(d, sizeof(d), "%s", fact_desc); snprintf(x, sizeof(x), "%s", fact_text);
+    snprintf(src, sizeof(src), "%s", fact_src);
+    const float FY = 124, FH = 92;
+    if (brk) {
+        if (ch && ch->next[0]) { text(10, FY, 0.45f, COL_ACCENT, 0, 0, "UP NEXT"); text(10, FY + 16, 0.55f, COL_TEXT, C2D_WordWrap, 380, "%s", fit(ch->next, 80)); }
+    } else if (x[0]) {
+        if (d[0]) text(10, FY, 0.45f, COL_ACCENT, 0, 0, "%s", fit(d, 60));
+        float ty = FY + (d[0] ? 17 : 0), th_box = FH - (d[0] ? 17 : 0);
+        float tw = text_width(0.44f, x);
+        float lines = ceilf(tw * 1.04f / 380.0f), th = lines * 13.2f, over = th - th_box;
+        float off = 0;
+        if (over > 4) {                                   // longer than the box: hold, scroll down, hold, back up
+            float run = over / 8.0f, cycle = 6.0f + run + 4.0f + run;
+            float t = fmodf((osGetTime() % 3600000) / 1000.0f, cycle);
+            off = t < 6 ? 0 : t < 6 + run ? (t - 6) * 8 : t < 10 + run ? over : over - (t - 10 - run) * 8;
+        }
+        text(10, ty - off, 0.44f, COL_TEXT, C2D_WordWrap, 380, "%s", x);
+        float z = zlayer; zlayer = 0.3f;                 // cover what scrolled outside the box
+        rect(0, 25, 400, ty - 25, COL_BG);
+        rect(0, FY + FH, 400, 240 - FY - FH, COL_BG);
+        // (redraw what the cover hid)
+        if (ch) rect(0, 22, 400, 3, ch->color);
+        rtext(10, 30, 0.7f, COL_ACCENT, 0, 0, "%s%s%s", ch ? ch->dial : "", ch ? "  " : "", chname);
+        text(10, 58, 0.62f, COL_TEXT, C2D_WordWrap, 380, "%s%s%s%s", fit(title, 90), year[0] ? " (" : "", year, year[0] ? ")" : "");
+        if (have && ln.end_ms > ln.start_ms && ln.start_ms > 0) {
+            double f = (double)((s64)sn - ln.start_ms) / (double)(ln.end_ms - ln.start_ms);
+            if (f < 0) f = 0;
+        if (f > 1) f = 1;
+            rect(10, 100, 380, 5, COL_ROW);
+            rect(10, 100, (float)(380 * f), 5, COL_ACCENT);
+            char a[16], b[16];
+            clock_str((u64)ln.start_ms, a, sizeof(a)); clock_str((u64)ln.end_ms, b, sizeof(b));
+            text(10, 106, 0.4f, COL_DIM, 0, 0, "%s", a);
+            text(390, 106, 0.4f, COL_DIM, C2D_AlignRight, 0, "%s", b);
+        }
+        if (d[0]) text(10, FY, 0.45f, COL_ACCENT, 0, 0, "%s", fit(d, 60));
+        text(390, 222, 0.36f, COL_DIM, C2D_AlignRight, 0, "from %s", src);
+        text(10, 222, 0.36f, COL_DIM, 0, 0, "TV tab: sets & rooms - circle pad: zoom - CC: captions");
+        zlayer = z;
+    } else if (ch && ch->desc[0]) {
+        text(10, FY, 0.44f, COL_DIM, C2D_WordWrap, 380, "%s", fit(ch->desc, 300));
+    }
+    text(10, 222, 0.36f, COL_DIM, 0, 0, "TV tab: sets & rooms - circle pad: zoom - CC: captions");
+}
+
+static void draw_tv(void) {
+    char vn[LINK_MAX_VIEWS][40]; int cur = 0;
+    int nv = link_views(vn, LINK_MAX_VIEWS, &cur);
+    if (!nv) { text(160, 110, 0.5f, COL_DIM, C2D_AlignCenter, 0, "Waiting for the TV's sets and rooms..."); draw_tabs(); return; }
+    if (tv_sel < 0 || tv_sel >= nv) tv_sel = cur;
+    if (tv_sel < tv_scroll) tv_scroll = tv_sel;
+    if (tv_sel >= tv_scroll + 6) tv_scroll = tv_sel - 5;
+    for (int r = 0; r < 6 && tv_scroll + r < nv; r++) {
+        int i = tv_scroll + r;
+        float y = 30 + r * 31;
+        rect(8, y, 304, 28, i == tv_sel ? COL_ROW : COL_PANEL);
+        if (i == cur) rect(8, y, 4, 28, COL_ACCENT);
+        text(20, y + 5, 0.52f, i == cur ? COL_ACCENT : COL_TEXT, 0, 0, "%s", vn[i]);
+        if (i == cur) text(304, y + 7, 0.42f, COL_ACCENT, C2D_AlignRight, 0, "ON THE TV");
+        else if (i == 0) text(304, y + 7, 0.42f, COL_DIM, C2D_AlignRight, 0, "no set");
+        else if (i <= 4) text(304, y + 7, 0.42f, COL_DIM, C2D_AlignRight, 0, "TV set");
+        else text(304, y + 7, 0.42f, COL_DIM, C2D_AlignRight, 0, "room");
+    }
+    zlayer = 0.3f;
+    rect(0, 218, 320, 22, COL_PANEL);
+    text(160, 222, 0.38f, COL_DIM, C2D_AlignCenter, 0, "Up/Down choose - A or tap: show it on the TV");
+    draw_tabs();
+    zlayer = 0;
+}
+
 static void handle_touch(touchPosition t) {
+    if (tab == TAB_CHAT && cfg_mode == 0 && t.py >= 175 && t.py < 204 && t.px >= 6 && link_active()) {   // TV remote: react on the TV
+        int i = (int)((t.px - 6) / 44.5f);
+        if (i >= 0 && i < 7 && link_opt_can_react() && osGetTime() - react_last > 500) {
+            char a[4]; snprintf(a, sizeof(a), "%d", i);
+            link_cmd("REACT", a);
+            react_last = osGetTime();
+            react_flash = i; react_flash_until = osGetTime() + 600;
+        }
+        return;
+    }
     if (tab == TAB_CHAT && cfg_mode == 0 && t.py >= 175 && t.py < 204 && t.px >= 6) {
         int i = (int)((t.px - 6) / 44.5f);
         const ProgramInfo* pi = player_program();
@@ -2528,6 +3067,13 @@ static void handle_touch(touchPosition t) {
         return;
     }
     if (tab == TAB_REMOTE) { remote_touch(t, 0); return; }
+    if (TAB_IS_TV && t.py >= 30 && t.py < 218) {                   // TV tab: tap a set / room
+        char vn[LINK_MAX_VIEWS][40]; int cur = 0;
+        int nv = link_views(vn, LINK_MAX_VIEWS, &cur);
+        int i = tv_scroll + (int)((t.py - 30) / 31);
+        if (i >= 0 && i < nv) { tv_sel = i; char a[8]; snprintf(a, sizeof(a), "%d", i); link_cmd("VIEW", a); sfx_play(SFX_FLIP); }
+        return;
+    }
     if (tab == TAB_GUIDE && t.py >= LIST_Y && t.py < LIST_Y + VISIBLE_ROWS * ROW_H) {
         int i = guide_scroll + (int)((t.py - LIST_Y + guide_frac) / ROW_H);   // (the list may be part-scrolled)
         if (i < guide_n) { if (i == cursor) tune_now(i); else cursor = i; }
@@ -2556,12 +3102,12 @@ static u32 choose(C3D_RenderTarget* top, C3D_RenderTarget* bot, const char* titl
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
         C2D_TextBufClear(tbuf);
         C2D_TargetClear(top, COL_BG);
-        C2D_SceneBegin(top);
+        scene_top(top);
         text(200, 40, 1.0f, COL_ACCENT, C2D_AlignCenter, 0, "SPELUNKR");
         text(200, 90, 0.6f, COL_TEXT, C2D_AlignCenter, 0, "%s", title);
         text(200, 125, 0.45f, COL_DIM, C2D_AlignCenter | C2D_WordWrap, 360, "%s", body);
         C2D_TargetClear(bot, COL_PANEL);
-        C2D_SceneBegin(bot);
+        scene_bot(bot);
         text(160, 70, 0.55f, COL_ACCENT, C2D_AlignCenter, 0, "A: %s", a_label);
         if (x_label) text(160, 110, 0.55f, COL_TEXT, C2D_AlignCenter, 0, "X: %s", x_label);
         if (b_label) text(160, 150, 0.55f, COL_DIM, C2D_AlignCenter, 0, "B: %s", b_label);
@@ -2569,6 +3115,76 @@ static u32 choose(C3D_RenderTarget* top, C3D_RenderTarget* bot, const char* titl
         C3D_FrameEnd(0);
     }
     return 0;
+}
+
+
+// Every 30 s: has a favorite show come on on another channel? Say so once on the crawl
+// (like the Switch / PC app's "is on CH x" notice). Each channel + title is told once.
+static bool fav_hush;                                  // a show was just starred: what's on now is no news
+static void check_favorite_starts(void) {
+    static u64 next_check;
+    static u32 told[48]; static int ntold;
+    if (fav_hush) next_check = 0;
+    if (osGetTime() < next_check || !guide_loaded || !fav_count()) return;
+    next_check = osGetTime() + 30000;
+    char msg[160] = "", logt[120] = "";
+    bool hush = fav_hush; fav_hush = false;
+    LightLock_Lock(&dlock);
+    for (int i = 0; i < guide_n && (hush || !msg[0]); i++) {
+        const Channel* c = &guide[i];
+        if (!strcmp(c->id, tuned_id) || !c->now[0] || !fav_is(c->now)) continue;
+        u32 h = 2166136261u;                          // (FNV-1a of channel id + title)
+        for (const char* q = c->id; *q; q++) h = (h ^ (u8)*q) * 16777619u;
+        for (const char* q = c->now; *q; q++) h = (h ^ (u8)*q) * 16777619u;
+        bool seen = false;
+        for (int k = 0; k < ntold; k++) if (told[k] == h) seen = true;
+        if (seen) continue;
+        told[ntold < 48 ? ntold++ : (int)(h % 48)] = h;
+        if (hush) continue;                           // (just starred: remember it, say nothing)
+        snprintf(msg, sizeof(msg), "FAVORITE ON NOW: %s on CH %s %s", fit(c->now, 60), c->dial, fit(c->name, 24));
+        snprintf(logt, sizeof(logt), "%s on %s", fit(c->now, 60), c->id);
+    }
+    LightLock_Unlock(&dlock);
+    if (msg[0]) { bulletin_post(msg, 15000); log_printf("favorites: %s", logt); }
+}
+
+// A short list to pick from (the guide's X menu): Up/Down + A, or tap a row; B cancels.
+// Returns the row picked, or -1.
+static int pick_menu(C3D_RenderTarget* top, C3D_RenderTarget* bot, const char* title, const char* sub,
+                     const char* const* rows, int n) {
+    int sel = 0;
+    bool was_touching = true;                         // (wait for a fresh tap)
+    while (aptMainLoop()) {
+        hidScanInput();
+        u32 down = hidKeysDown(), held = hidKeysHeld();
+        if (down & KEY_B) return -1;
+        if (down & KEY_DUP) sel = (sel + n - 1) % n;
+        if (down & KEY_DDOWN) sel = (sel + 1) % n;
+        if (down & KEY_A) return sel;
+        if (held & KEY_TOUCH) {
+            touchPosition tp; hidTouchRead(&tp);
+            if (!was_touching) for (int r = 0; r < n; r++) if (tp.py >= 40 + r * 44 && tp.py < 76 + r * 44) { sel = r; return r; }
+            was_touching = true;
+        } else was_touching = false;
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        C2D_TextBufClear(tbuf);
+        C2D_TargetClear(top, COL_BG);
+        scene_top(top);
+        text(200, 40, 1.0f, COL_ACCENT, C2D_AlignCenter, 0, "SPELUNKR");
+        text(200, 95, 0.6f, COL_TEXT, C2D_AlignCenter, 0, "%s", title);
+        text(200, 125, 0.45f, COL_DIM, C2D_AlignCenter | C2D_WordWrap, 360, "%s", sub);
+        C2D_TargetClear(bot, COL_PANEL);
+        scene_bot(bot);
+        for (int r = 0; r < n; r++) {
+            float y = 40 + r * 44;
+            rect(16, y, 288, 36, r == sel ? COL_ACCENT : COL_ROW);
+            text(30, y + 9, 0.5f, r == sel ? COL_BG : COL_TEXT, 0, 0, "%s", rows[r]);
+        }
+        text(160, 214, 0.42f, COL_DIM, C2D_AlignCenter, 0, "A: choose    B: cancel");
+        dim_frame(top, bot);
+        C3D_FrameEnd(0);
+    }
+    return -1;
 }
 
 // Settings > APP > Updates: confirm, then download + install with a progress bar.
@@ -2592,14 +3208,14 @@ static void update_run(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
         C2D_TextBufClear(tbuf);
         C2D_TargetClear(top, COL_BG);
-        C2D_SceneBegin(top);
+        scene_top(top);
         text(200, 40, 1.0f, COL_ACCENT, C2D_AlignCenter, 0, "SPELUNKR");
         text(200, 90, 0.6f, COL_TEXT, C2D_AlignCenter, 0, "Installing %s", upd_rel.tag);
         rect(50, 130, 300, 18, COL_PANEL);
         rect(52, 132, 296 * f, 14, COL_ACCENT);
         text(200, 158, 0.45f, COL_DIM, C2D_AlignCenter, 0, "%.1f of %.1f MB", upd_done / 1048576.0, upd_rel.size / 1048576.0);
         C2D_TargetClear(bot, COL_PANEL);
-        C2D_SceneBegin(bot);
+        scene_bot(bot);
         text(160, 100, 0.5f, COL_TEXT, C2D_AlignCenter, 0, "Keep the power on until it's done.");
         dim_frame(top, bot);
         C3D_FrameEnd(0);
@@ -2631,18 +3247,36 @@ static void bottom_backlight(bool on) {
     if (on) GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTTOM); else GSPLCD_PowerOffBacklight(GSPLCD_SCREEN_BOTTOM);
     gspLcdExit();
 }
+// Sleep timer: both screens dark, then back on at the first button or touch (and
+// always before HOME, exit or anything else that hands the screens to the system).
+static void screens_off(void) {
+    if (R_FAILED(gspLcdInit())) return;
+    GSPLCD_PowerOffBacklight(GSPLCD_SCREEN_BOTH);
+    gspLcdExit();
+    screens_dark = true;
+    bottom_lit = false;
+}
+static void screens_on(void) {
+    if (!screens_dark) return;
+    if (R_SUCCEEDED(gspLcdInit())) { GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTH); gspLcdExit(); }
+    screens_dark = false;
+    bottom_lit = true;
+    last_input = osGetTime();                    // (so "bottom off when idle" starts counting again)
+}
 
 // Dims whatever was just drawn on both screens (call right before C3D_FrameEnd).
 static void dim_frame(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
-    if (cfg_top) { C2D_SceneBegin(top); dim_screen(400, 240, DIM_ALPHA[cfg_top]); }
-    if (cfg_bottom >= 1) { C2D_SceneBegin(bot); dim_screen(320, 240, 150); }   // Dim, and Off-when-idle while it's on
+    if (cfg_top) { scene_top(top); dim_screen(400, 240, DIM_ALPHA[cfg_top]); }
+    if (cfg_bottom >= 1) { scene_bot(bot); dim_screen(320, 240, 150); }   // Dim, and Off-when-idle while it's on
 }
 static void apply_screens(void) {
     if (cfg_top > 4) cfg_top = 4;
+    screens_on();
     if (!bottom_lit) { bottom_backlight(true); bottom_lit = true; }
     last_input = osGetTime();
 }
 static void restore_screens(void) {
+    screens_on();
     if (!bottom_lit) { bottom_backlight(true); bottom_lit = true; }
 }
 
@@ -2854,11 +3488,11 @@ static bool kid_pick_channels(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
         C2D_TextBufClear(tbuf);
         C2D_TargetClear(top, COL_BG);
-        C2D_SceneBegin(top);
+        scene_top(top);
         text(200, 60, 0.9f, COL_ACCENT, C2D_AlignCenter, 0, "KID MODE");
         text(200, 100, 0.5f, COL_TEXT, C2D_AlignCenter | C2D_WordWrap, 360, "Pick the channels kids can watch.\nA: tick or untick - X or START: done - B: cancel");
         C2D_TargetClear(bot, COL_PANEL);
-        C2D_SceneBegin(bot);
+        scene_bot(bot);
         int count = 0; for (int i = 0; i < n; i++) count += on[i];
         text(160, 6, 0.5f, COL_ACCENT, C2D_AlignCenter, 0, "%d channel%s picked", count, count == 1 ? "" : "s");
         for (int r = 0; r < ROWS && scroll + r < n; r++) {
@@ -2940,13 +3574,13 @@ static bool profile_pick_channels(C3D_RenderTarget* top, C3D_RenderTarget* bot, 
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
         C2D_TextBufClear(tbuf);
         C2D_TargetClear(top, COL_BG);
-        C2D_SceneBegin(top);
+        scene_top(top);
         text(200, 54, 0.85f, COL_ACCENT, C2D_AlignCenter, 0, "%s", pr->name);
         text(200, 92, 0.5f, COL_TEXT, C2D_AlignCenter | C2D_WordWrap, 360, pr->kid ?
              "Tick the channels this kid profile can watch.\nNew channels stay hidden until you add them.\nA: tick or untick - X or START: done - B: cancel" :
              "Untick the channels you don't want to see.\nA: tick or untick - X or START: done - B: cancel");
         C2D_TargetClear(bot, COL_PANEL);
-        C2D_SceneBegin(bot);
+        scene_bot(bot);
         int count = 0; for (int i = 0; i < n; i++) count += on[i];
         if (osGetTime() < need_one_until) text(160, 6, 0.5f, C2D_Color32(0xFF, 0x7A, 0x6A, 0xFF), C2D_AlignCenter, 0, "Pick at least one channel");
         else text(160, 6, 0.5f, COL_ACCENT, C2D_AlignCenter, 0, "%d of %d channels shown", count, n);
@@ -3059,13 +3693,13 @@ static void profile_menu(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
         C2D_TextBufClear(tbuf);
         C2D_TargetClear(top, COL_BG);
-        C2D_SceneBegin(top);
+        scene_top(top);
         text(200, 40, 0.9f, COL_ACCENT, C2D_AlignCenter, 0, "PROFILES");
         text(200, 84, 0.46f, COL_TEXT, C2D_AlignCenter | C2D_WordWrap, 370,
              "Each profile shows its own channels. A kid profile only shows the channels you pick, and needs the PIN to leave or change.");
         text(200, 150, 0.44f, COL_DIM, C2D_AlignCenter | C2D_WordWrap, 370, "A switch - X channels - Y rename - L kid on/off - R delete - B back");
         C2D_TargetClear(bot, COL_PANEL);
-        C2D_SceneBegin(bot);
+        scene_bot(bot);
         text(160, 8, 0.5f, COL_ACCENT, C2D_AlignCenter, 0, "Now: %s", profiles[prof_cur].name);
         for (int r = 0; r < rows; r++) {
             float y = 40 + r * 32;
@@ -3086,7 +3720,7 @@ static void show_tips(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
     static const char* T[][2] = {
         { "Welcome to SPELUNKR", "Free, always-on TV from the Internet Archive. Pick a channel in the GUIDE with Up/Down, press A to watch." },
         { "Flipping channels", "B jumps back to the last channel. The REMOTE tab has a number pad, CH +/-, and SPELUNK for a random channel - or switch it to a rotary dial." },
-        { "Profiles & what's next", "Press X on a channel to hide it. Settings > APP > Profile gives each person their own channels - or a kid profile behind a PIN. Swipe the guide sideways (or tap NOW | NEXT) to see what's on next." },
+        { "Profiles & what's next", "Press X on a channel to favorite the show or the channel, or hide it. Settings > APP > Profile gives each person their own channels - or a kid profile behind a PIN. Swipe the guide sideways (or tap NOW | NEXT) to see what's on next." },
         { "Lock & zoom", "L + R + Y locks the controls (no changing channels) - handy for little hands. Push the circle pad up or down to zoom a tape; it's remembered for that tape." },
         { "Sound & picture", "Left/Right: volume. Y: pause. ZL/ZR: nudge picture vs. sound (remembered for that video). C-stick: screenshot. CHAT has live chat and reactions." },
         { "Settings", "SELECT opens Settings: sleep timer, brightness, waiting music, kid mode and more. START quits." },
@@ -3103,13 +3737,38 @@ static void show_tips(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
 static void settings_menu(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
     static const char* BOT[] = { "On", "Dim", "Off when idle" };
     static const char* MUS[] = { "Off", "Smooth jazz", "Chill chiptune", "Elevator muzak" };
-    enum { S_BOTTOM, S_TOP, S_SLEEP, S_AUTOVOL, S_MUSIC, S_MZVOL, S_STATIC, S_SFX, S_SCROLL, S_NET, S_KIDS, S_STATS, S_TIPS, S_ABOUT, S_REACTS, S_FONT, S_UPDATE, S_CAPS, S_N };
-    // Three pages, bigger text: L/R (or tapping a page name) switches pages.
-    static const char* PAGE_NAMES[3] = { "PICTURE", "SOUND", "APP" };
-    static const int PAGES[3][6] = {
-        { S_BOTTOM, S_TOP, S_SLEEP, S_SCROLL, S_REACTS, S_FONT },
-        { S_AUTOVOL, S_MUSIC, S_MZVOL, S_STATIC, S_SFX, S_CAPS },
-        { S_NET, S_KIDS, S_STATS, S_TIPS, S_ABOUT, S_UPDATE },
+    enum { S_BOTTOM, S_TOP, S_SLEEP, S_AUTOVOL, S_MUSIC, S_MZVOL, S_STATIC, S_SFX, S_SCROLL, S_NET, S_KIDS, S_STATS, S_TIPS, S_ABOUT, S_REACTS, S_FONT, S_UPDATE, S_CAPS, S_HDSLIDE, S_LINK, S_N };
+    // Four pages (L/R or tap a page name). The top screen explains whichever setting is
+    // highlighted, so nothing needs guessing.
+    #define S_PAGES 4
+    static const char* PAGE_NAMES[S_PAGES] = { "PICTURE", "SOUND", "WATCH", "APP" };
+    static const int PAGES[S_PAGES][6] = {                  // (-1 ends a shorter page)
+        { S_TOP, S_BOTTOM, S_FONT, S_CAPS, S_REACTS, S_HDSLIDE },
+        { S_AUTOVOL, S_MUSIC, S_MZVOL, S_STATIC, S_SFX, -1 },
+        { S_SLEEP, S_SCROLL, S_KIDS, S_STATS, S_NET, -1 },
+        { S_LINK, S_UPDATE, S_TIPS, S_ABOUT, -1, -1 },
+    };
+    static const char* HELP[S_N] = {
+        /* S_BOTTOM  */ "The touch screen's light: always on, dimmed, or off after a few seconds without a touch (any touch or button wakes it).",
+        /* S_TOP     */ "How bright the top screen is while SPELUNKR runs. \"System\" leaves the HOME Menu's setting alone; yours comes back when you quit.",
+        /* S_SLEEP   */ "Turn the TV off by itself: sound stops and both screens go dark. Press any button to wake it.",
+        /* S_AUTOVOL */ "Evens out loud and quiet tapes so you don't reach for the volume every show. The volume slider still works on top of it.",
+        /* S_MUSIC   */ "Music while a channel tunes in, during breaks, and in menus.",
+        /* S_MZVOL   */ "How loud the waiting music plays.",
+        /* S_STATIC  */ "The TV-static hiss between channels, like an old set. Off, or 1 to 10.",
+        /* S_SFX     */ "Clicks and the channel-flip sound.",
+        /* S_SCROLL  */ "When you leave the guide alone for a few seconds, it rolls by slowly like an old cable-TV guide channel.",
+        /* S_NET     */ "Download connections for each tape. More is faster on good Wi-Fi; drop to 1 if channels stall on a weak signal.",
+        /* S_KIDS    */ "Profiles: each keeps its own favorites and hidden channels. A kid profile only shows the channels a grown-up picks, with a PIN to leave.",
+        /* S_STATS   */ "Adds a STATS tab with the network, picture and sound details. Handy when sending a bug report.",
+        /* S_TIPS    */ "Show the quick tour of the buttons and tabs again.",
+        /* S_ABOUT   */ "Version, credits and where to send bug reports.",
+        /* S_REACTS  */ "Other viewers' reactions float up over the picture at the moment they were sent.",
+        /* S_FONT    */ "VCR: the retro TV lettering. Classic: the 3DS's own font (easier to read in long lists).",
+        /* S_UPDATE  */ "SPELUNKR checks for a new version each time it starts. When one is out, press A here to install it (the app closes when it's done).",
+        /* S_CAPS    */ "Subtitles from the tape's archive.org page when it has them (about 1 in 3 tapes). Speech-to-text ones can be rough.",
+        /* S_HDSLIDE */ "Some HD tapes are too big for the 3DS to play smoothly. On: show a new picture every few seconds. Off: play just their sound.",
+        /* S_LINK    */ "Use this 3DS as the remote for SPELUNKR on your PC or Switch (same Wi-Fi). The first time, type the code the TV shows. While linked, this 3DS doesn't play.",
     };
     int page = 0, row_sel = 0, sel = PAGES[0][0];
     if (!bottom_lit) { bottom_backlight(true); bottom_lit = true; }
@@ -3118,17 +3777,18 @@ static void settings_menu(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
         u32 d = hidKeysDown();
         if ((d & (KEY_B | KEY_SELECT | KEY_START)) || upd_exit) break;
         muzak_request(true, true);                    // a little music while you browse settings
+        link_code_check();                            // the TV asked for its pairing code: ask right away (not after B)
+        if (d & (KEY_L | KEY_R)) { page = (page + ((d & KEY_R) ? 1 : S_PAGES - 1)) % S_PAGES; row_sel = 0; sfx_play(SFX_CLICK); }
         int n_rows = 0; while (n_rows < 6 && PAGES[page][n_rows] >= 0) n_rows++;
-        if (d & (KEY_L | KEY_R)) { page = (page + ((d & KEY_R) ? 1 : 2)) % 3; row_sel = 0; sfx_play(SFX_CLICK); }
-        n_rows = 0; while (n_rows < 6 && PAGES[page][n_rows] >= 0) n_rows++;
         if (d & KEY_DUP) row_sel = (row_sel + n_rows - 1) % n_rows;
         if (d & KEY_DDOWN) row_sel = (row_sel + 1) % n_rows;
         int dir = (d & (KEY_DRIGHT | KEY_A)) ? 1 : (d & KEY_DLEFT) ? -1 : 0;
         if (d & KEY_TOUCH) {
             touchPosition t; hidTouchRead(&t);
-            if (t.py < 30) { int pg = t.px / 107; if (pg > 2) pg = 2; if (pg != page) { page = pg; row_sel = 0; sfx_play(SFX_CLICK); } dir = 0; }
+            if (t.py < 30) { int pg = t.px / 80; if (pg > S_PAGES - 1) pg = S_PAGES - 1; if (pg != page) { page = pg; row_sel = 0; sfx_play(SFX_CLICK); } dir = 0; }
             else {
-                int row = ((int)t.py - 38) / 32;
+                n_rows = 0; while (n_rows < 6 && PAGES[page][n_rows] >= 0) n_rows++;
+                int row = ((int)t.py - 36) / 31;
                 if (row >= 0 && row < n_rows) { row_sel = row; dir = 1; }
             }
         }
@@ -3144,6 +3804,8 @@ static void settings_menu(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
             else if (sel == S_REACTS) cfg_reacts = !cfg_reacts;
             else if (sel == S_FONT) cfg_vcrfont = !cfg_vcrfont;
             else if (sel == S_CAPS) { cfg_captions = !cfg_captions; log_printf("settings: captions %s", cfg_captions ? "on" : "off"); }
+            else if (sel == S_HDSLIDE) { cfg_hdslides = !cfg_hdslides; player_set_hd_slideshow(cfg_hdslides); }
+            else if (sel == S_LINK && (d & (KEY_A | KEY_TOUCH | KEY_DLEFT | KEY_DRIGHT))) { cfg_link = !cfg_link; link_enable(cfg_link); }
             else if (sel == S_TIPS && (d & (KEY_A | KEY_TOUCH))) show_tips(top, bot);
             else if (sel == S_NET) { cfg_dual = (cfg_dual + 3 + dir) % 3; player_set_two_connections(cfg_dual); log_printf("settings: downloads now %d connection%s", cfg_dual + 1, cfg_dual ? "s" : ""); }
             else if (sel == S_KIDS && (d & (KEY_A | KEY_TOUCH))) profile_menu(top, bot);
@@ -3156,12 +3818,12 @@ static void settings_menu(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
                 cfg_static = lvl > 0; if (lvl > 0) cfg_stvol = lvl;
                 muzak_set_static(cfg_static ? cfg_stvol / 10.0f : 0.0f);
             }
-            else if (sel == S_STATS) { cfg_stats = !cfg_stats; if (!cfg_stats && tab == TAB_STATS) tab = TAB_NOW; }
+            else if (sel == S_STATS) { cfg_stats = !cfg_stats; if (!cfg_stats && tab == TAB_STATS && !link_active()) tab = TAB_NOW; }
             else if (sel == S_ABOUT && (d & (KEY_A | KEY_TOUCH))) {
                 choose(top, bot, "SPELUNKR for New 3DS",
                        "An unofficial client for spelunkr.tv - free TV built from the Internet Archive.\n"
                        "Up/Down browse - A watch - Y pause - Left/Right volume - ZL/ZR picture sync - C-stick screenshot - L/R tabs - START quit\n"
-                       "SPELUNKR for 3DS (unofficial) - a fan-made app, not made by spelunkr. Watch it on the web at spelunkr.tv. Version " APP_VERSION " (build " BUILD_ID ") by The Logical Shaman. Bug reports: send the newest log from /3ds/spelunkr3ds/logs/",
+                       "SPELUNKR for 3DS (unofficial) - a fan-made app, not made by spelunkr. Watch it on the web at spelunkr.tv. Version " APP_VERSION " (build " BUILD_ID ") by The Logical Shaman. Reaction art: Twemoji (CC-BY 4.0). Bug reports: send the newest log from /3ds/spelunkr3ds/logs/",
                        "Back", NULL, NULL);
             }
             else if (sel == S_UPDATE && (d & (KEY_A | KEY_TOUCH))) {
@@ -3171,19 +3833,12 @@ static void settings_menu(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
             }
             if (sel != S_ABOUT && sel != S_KIDS && sel != S_TIPS && sel != S_SLEEP && sel != S_UPDATE) { apply_screens(); config_save(); }
         }
-        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
-        C2D_TextBufClear(tbuf);
-        C2D_TargetClear(top, COL_BG);
-        C2D_SceneBegin(top);
-        text(200, 70, 1.0f, COL_ACCENT, C2D_AlignCenter, 0, "SPELUNKR");
-        text(200, 120, 0.5f, COL_DIM, C2D_AlignCenter, 0, "Settings - Up/Down choose, Left/Right/A change, B back");
-        C2D_TargetClear(bot, COL_PANEL);
-        C2D_SceneBegin(bot);
         char topv[24];
         snprintf(topv, sizeof(topv), "%s", bright_label());
         char slv[16];
         if (cfg_sleep_min) snprintf(slv, sizeof(slv), "%d min", cfg_sleep_min); else snprintf(slv, sizeof(slv), "Off");
-        char mzv[16], stv[16], prof_label[24], updv[32];
+        char mzv[16], stv[16], prof_label[24], updv[32], linkv[48];
+        if (cfg_link) link_status(linkv, sizeof(linkv)); else snprintf(linkv, sizeof(linkv), "Off");
         switch (upd_state) {
             case UPD_CURRENT:   snprintf(updv, sizeof(updv), "Up to date"); break;
             case UPD_AVAILABLE: snprintf(updv, sizeof(updv), "%s - press A", upd_rel.tag); break;
@@ -3195,18 +3850,32 @@ static void settings_menu(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
         snprintf(mzv, sizeof(mzv), "%d of 10", cfg_mzvol);
         if (cfg_static) snprintf(stv, sizeof(stv), "%d of 10", cfg_stvol); else snprintf(stv, sizeof(stv), "Off");
         const char* labels[S_N] = { "Bottom screen", "Top brightness", "Sleep timer", "Auto volume", "Waiting music", "Music volume", "TV static",
-                                    "Sound effects", "Guide auto-scroll", "Downloads", "Profile", "Stats tab", "Show tips", "About SPELUNKR", "Reactions on screen", "Font", "Updates", "Captions" };
+                                    "Sound effects", "Guide auto-scroll", "Downloads", "Profile", "Stats tab", "Show tips", "About SPELUNKR", "Reactions on screen", "Font", "Updates", "Captions", "HD slideshow", "TV remote" };
         const char* vals[S_N] = { BOT[cfg_bottom % 3], topv, slv, cfg_autovol ? "On" : "Off", MUS[cfg_muzak % 4], mzv, stv,
                                   cfg_sfx ? "On" : "Off", cfg_autoscroll ? "On" : "Off", cfg_dual == 2 ? "3 connections" : cfg_dual == 1 ? "2 connections" : "1 connection",
-                                  prof_label, cfg_stats ? "On" : "Off", "", "", cfg_reacts ? "On" : "Off", cfg_vcrfont ? "VCR" : "Classic", updv, cfg_captions ? "On" : "Off" };
-        for (int pg = 0; pg < 3; pg++) {                                   // page tabs
-            float x = pg * 106.67f;
-            rect(x + 2, 2, 102, 26, pg == page ? COL_ACCENT : COL_ROW);
-            text(x + 53, 6, 0.52f, pg == page ? COL_BG : COL_DIM, C2D_AlignCenter, 0, "%s", PAGE_NAMES[pg]);
+                                  prof_label, cfg_stats ? "On" : "Off", "A to open", "A to open", cfg_reacts ? "On" : "Off", cfg_vcrfont ? "VCR" : "Classic", updv, cfg_captions ? "On" : "Off", cfg_hdslides ? "On" : "Off (sound only)", linkv };
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        C2D_TextBufClear(tbuf);
+        C2D_TargetClear(top, COL_BG);
+        scene_top(top);
+        // Top screen: the highlighted setting, its value, and what it does.
+        rtext(200, 14, 0.7f, COL_ACCENT, C2D_AlignCenter, 0, "SETTINGS");
+        text(200, 44, 0.42f, COL_DIM, C2D_AlignCenter, 0, "%s", PAGE_NAMES[page]);
+        rect(40, 64, 320, 1, COL_ROW);
+        text(200, 74, 0.75f, COL_TEXT, C2D_AlignCenter, 0, "%s", labels[sel]);
+        if (vals[sel][0]) text(200, 104, 0.6f, COL_ACCENT, C2D_AlignCenter, 0, "%s", vals[sel]);
+        text(48, 138, 0.48f, COL_DIM, C2D_WordWrap, 304, "%s", HELP[sel]);
+        text(200, 218, 0.4f, COL_DIM, C2D_AlignCenter, 0, "Up/Down choose - Left/Right or A change - L/R page - B back");
+        C2D_TargetClear(bot, COL_PANEL);
+        scene_bot(bot);
+        for (int pg = 0; pg < S_PAGES; pg++) {                             // page tabs
+            float x = pg * 80.0f;
+            rect(x + 2, 2, 76, 26, pg == page ? COL_ACCENT : COL_ROW);
+            text(x + 40, 6, 0.48f, pg == page ? COL_BG : COL_DIM, C2D_AlignCenter, 0, "%s", PAGE_NAMES[pg]);
         }
         for (int r = 0; r < 6 && PAGES[page][r] >= 0; r++) {
             int i = PAGES[page][r];
-            float y = 38 + r * 32;
+            float y = 36 + r * 31;
             rect(8, y, 304, 28, i == sel ? COL_ACCENT : COL_ROW);
             u32 fg = i == sel ? COL_BG : COL_TEXT;
             text(16, y + 5, 0.52f, fg, 0, 0, "%s", labels[i]);
@@ -3223,6 +3892,7 @@ int main(void) {
     bool is_new = false;
     APT_CheckNew3DS(&is_new);
     if (is_new) osSetSpeedupEnable(true);
+    if (is_new) { gfxSet3D(false); gfxSetWide(true); top_wide = true; }   // 800px top screen (see scene_top)
 
     C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
     C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
@@ -3252,6 +3922,7 @@ int main(void) {
         snprintf(stamp, sizeof(stamp), "%04d-%02d-%02d_%02d-%02d", tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday, tmv.tm_hour, tmv.tm_min);
         log_open_session(CONFIG_DIR "/logs", stamp, cid, BUILD_ID);
         log_printf("SPELUNKR 3DS starting (v%s, build %s, console %s, %s)", APP_VERSION, BUILD_ID, cid, stamp);
+        log_printf("screen: top screen %s", top_wide ? "800x240 (sharp mode: tapes keep twice the detail across)" : "400x240");
         LightLock_Init(&log_lk);
         log_set_lock(log_lock_fn, log_unlock_fn);
         s32 lp = 0x30;
@@ -3283,7 +3954,11 @@ int main(void) {
     config_load();
     romfsInit();
     atlas_load();                                     // the VCR fonts (64 KB glyph atlas)
-    log_printf("mem: linear free %lu KB after start-up", (unsigned long)(linearSpaceFree() / 1024));
+    react_atlas_load();                               // Twemoji reactions (32 KB)
+    log_printf("mem: %lu MB for the app - %lu MB heap, %lu MB linear (video)", (unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) >> 20),
+               (unsigned long)(__ctru_heap_size >> 20), (unsigned long)(__ctru_linear_heap_size >> 20));
+    log_mem(" after start-up");
+    fav_init();
     js_engine_src = strdup("");                       // (no scheduler copy ships: the schedule comes from spelunkr's timetable)
     js_glue_src = slurp_file("romfs:/glue.js");
     js_rooms_src = slurp_file("romfs:/chat-rooms.json");
@@ -3293,12 +3968,13 @@ int main(void) {
     if (!fatal && cfg_mode == 1 && !cfg_host[0] && !ask_server()) fatal = "A server address is required.\nRun the companion server on your PC first.";
     if (!fatal && cfg_mode == 0) player_set_direct(js_engine_src, js_glue_src, CA_PATH, CACHE_DIR);
     sync_load();
-    if (!fatal) { player_set_volume(cfg_volume); player_set_av_offset(0); player_set_auto_volume(cfg_autovol); player_set_two_connections(cfg_dual); }
+    if (!fatal) { player_set_volume(cfg_volume); player_set_av_offset(0); player_set_auto_volume(cfg_autovol); player_set_two_connections(cfg_dual); player_set_hd_slideshow(cfg_hdslides); }
     log_printf("settings: downloads %d connection%s, auto volume %s, music %d, static %d", cfg_dual + 1, cfg_dual ? "s" : "", cfg_autovol ? "on" : "off", cfg_muzak, cfg_static);
     apply_screens();
     if (R_SUCCEEDED(gspLcdInit())) { GSPLCD_GetBrightness(GSPLCD_SCREEN_TOP, &orig_top_raw); gspLcdExit(); }   // to restore on exit
     if (cfg_bright >= 0) apply_brightness();
     if (!fatal && cfg_mode == 0) guide_load_snapshot();   // last guide shows instantly
+    if (!fatal && net_ok) { link_start(cfg_name[0] ? cfg_name : "3DS", cfg_link_tok, cfg_link_ip); link_enable(cfg_link); }
     if (!fatal && cfg_tips < 1) { show_tips(top, bot); cfg_tips = 1; config_save(); }
     LightLock_Init(&mz_lock);
     if (!fatal && ndsp_ok) {
@@ -3331,6 +4007,11 @@ int main(void) {
         hidScanInput();
         u32 down = hidKeysDown();
         u32 repeat = hidKeysDownRepeat();               // includes auto-repeat while held
+        if (screens_dark && (down || (hidKeysHeld() & KEY_TOUCH))) {   // dark after the sleep timer: the first press only wakes the screens
+            screens_on();
+            log_printf("ui: screens back on after the sleep timer");
+            down = repeat = 0;
+        }
         {   // L + R + Y together: lock / unlock the controls (hand it to the kids)
             const u32 COMBO = KEY_L | KEY_R | KEY_Y;
             if ((hidKeysHeld() & COMBO) == COMBO && (down & COMBO)) {
@@ -3360,12 +4041,12 @@ int main(void) {
             C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
             C2D_TextBufClear(tbuf);
             C2D_TargetClear(top, COL_BG);
-            C2D_SceneBegin(top);
+            scene_top(top);
             text(200, 60, 1.0f, COL_ACCENT, C2D_AlignCenter, 0, "SPELUNKR");
             text(200, 110, 0.5f, COL_TEXT, C2D_AlignCenter, 0, "%s", fatal);
             text(200, 210, 0.45f, COL_DIM, C2D_AlignCenter, 0, "Press START to exit");
             C2D_TargetClear(bot, COL_PANEL);
-            C2D_SceneBegin(bot);
+            scene_bot(bot);
             C3D_FrameEnd(0);
             continue;
         }
@@ -3396,6 +4077,7 @@ int main(void) {
             if (!bottom_lit) { bottom_backlight(true); bottom_lit = true; down &= ~KEY_TOUCH; repeat &= ~KEY_TOUCH; }
         }
         if (cfg_bottom == 2 && bottom_lit && osGetTime() - last_input > 6000) { bottom_backlight(false); bottom_lit = false; }
+        if ((down & (KEY_DLEFT | KEY_DRIGHT)) && link_active()) { volume_step((down & KEY_DRIGHT) ? 1 : -1); down &= ~(KEY_DLEFT | KEY_DRIGHT); }
         if (down & (KEY_DLEFT | KEY_DRIGHT)) {
             cfg_volume += (down & KEY_DRIGHT) ? 0.5f : -0.5f;
             if (cfg_volume < 1.0f) cfg_volume = 1.0f;
@@ -3414,7 +4096,20 @@ int main(void) {
             sync_dirty = osGetTime() + 2000;
         }
         if (sync_dirty && osGetTime() > sync_dirty) { sync_dirty = 0; sync_save(); }
-        {   // Zoom with the circle pad (up = in): very slow with a small push, faster at
+        if (link_active()) {   // TV remote: circle pad up / down = one zoom step on the TV per push
+            static int pad_dir;
+            circlePosition cp; hidCircleRead(&cp);
+            int d = cp.dy > 60 ? 1 : cp.dy < -60 ? -1 : 0;
+            if (d && d != pad_dir && tab != TAB_CHAT) {
+                link_cmd("ZOOM", d > 0 ? "+1" : "-1");
+                int z = link_opt_zoom();
+                if (z > 0) snprintf(toast, sizeof(toast), "TV zoom %d.%dx", (z + 10 * d) / 100, ((z + 10 * d) % 100) / 10);
+                else snprintf(toast, sizeof(toast), "TV zoom %s", d > 0 ? "in" : "out");
+                toast_until = osGetTime() + 1000;
+            }
+            pad_dir = d;
+        }
+        else {   // Zoom with the circle pad (up = in): very slow with a small push, faster at
             // full push (still gentle: ~2 s from 1x to the 2x limit), remembered per tape.
             circlePosition cp; hidCircleRead(&cp);
             int dy = cp.dy;
@@ -3431,6 +4126,7 @@ int main(void) {
         }
         // (deferred settings saves are written by the guide worker, off the screen thread)
         remote_tick();
+        link_tick();
         if (sleep_at) {                                  // sleep timer: fade out over the last 10 s, then stop
             u64 tn = osGetTime();
             if (tn + 10000 > sleep_at && tn < sleep_at && !muted) player_set_volume(cfg_volume * (float)(sleep_at - tn) / 10000.0f);
@@ -3440,7 +4136,8 @@ int main(void) {
                 player_stop();
                 player_set_volume(cfg_volume);
                 sleep_ended = true;
-                if (bottom_lit) { bottom_backlight(false); bottom_lit = false; }
+                screens_off();                           // both screens dark, no music: just off, like a TV
+                log_printf("ui: sleep timer - screens off, music off (any button wakes them)");
             }
         }
         if (wifi_came_back) {                        // (the check runs on the music thread)
@@ -3522,18 +4219,53 @@ int main(void) {
         if ((tab == TAB_CHAT) && (!chat_open || chat_tuned != tuned)) chat_refresh = 1;   // opened / channel changed
         if (chat_tuned != tuned) chat_prefetch = 1;      // new channel: have its chat ready before you look
         chat_open = tab == TAB_CHAT;
+        check_favorite_starts();
         chat_tuned = tuned;
         if (tab == TAB_CHAT && (down & KEY_X)) chat_refresh = 1;   // refresh chat now
         if ((down & KEY_B) && started) last_channel();                // flip back to the previous channel
-        if (tab == TAB_GUIDE && (down & KEY_X)) {                      // hide the highlighted channel from this profile
+        if (tab == TAB_GUIDE && (down & KEY_X)) {                      // the highlighted channel's menu: favorite the show or channel, or hide it
             int i = cursor >= 0 ? cursor : tuned;
             UserProfile* pr = &profiles[prof_cur];
-            if (pr->kid || ctl_locked) { snprintf(toast, sizeof(toast), pr->kid ? "Kid profile - ask a grown-up" : "Controls locked - L + R + Y to unlock"); toast_until = osGetTime() + 1800; }
-            else if (i >= 0 && i < guide_n && guide_n > 1) {
-                char body[160];
-                snprintf(body, sizeof(body), "Hide CH %s %s from the \"%s\" profile?\nBring it back any time: Settings > APP > Profile.", guide[i].dial, fit(guide[i].name, 22), pr->name);
-                if (choose(top, bot, "Hide channel?", body, "Hide", NULL, "Cancel") == KEY_A) {
-                    snprintf(toast, sizeof(toast), "CH %s hidden", guide[i].dial);
+            int pick = -1;
+            char show[120] = "", cid[48] = "", cdial[8] = "", cname[64] = "";
+            if (i >= 0 && i < guide_n) {
+                LightLock_Lock(&dlock);
+                const char* t = guide_view == 1 ? guide[i].next : guide[i].now;   // the programme shown in that row
+                if (t[0] && strcmp(t, "Loading...") && strcmp(t, "-")) snprintf(show, sizeof(show), "%s", t);
+                snprintf(cid, sizeof(cid), "%s", guide[i].id); snprintf(cdial, sizeof(cdial), "%s", guide[i].dial);
+                snprintf(cname, sizeof(cname), "%s", guide[i].name);
+                LightLock_Unlock(&dlock);
+                char sh[120]; fav_show_of(show, sh, sizeof(sh));
+                bool fs = show[0] && fav_is(show), fc = chan_fav(cid);
+                char r0[80], r1[60], sub[200];
+                snprintf(r0, sizeof(r0), "\xE2\x98\x85 %s", !show[0] ? "Favorite this show (none on)" : fs ? "Unfavorite this show" : "Favorite this show");
+                snprintf(r1, sizeof(r1), "\xE2\x98\x85 %s", fc ? "Unfavorite this channel" : "Favorite this channel");
+                const char* rows[3] = { r0, r1, "Hide this channel" };
+                snprintf(sub, sizeof(sub), "CH %s %s%s%s", cdial, fit(cname, 24), sh[0] ? "\n" : "", fit(sh, 44));
+                pick = pick_menu(top, bot, "In the guide", sub, rows, 3);
+                if (pick == 0) {
+                    if (!show[0]) snprintf(toast, sizeof(toast), "Nothing to star right now");
+                    else {
+                        bool on = fav_toggle(show);
+                        if (on) fav_hush = true;     // no "on now" notice for the show you just starred
+                        snprintf(toast, sizeof(toast), on ? "\xE2\x98\x85 %s added to favorites" : "%s removed from favorites", fit(sh, 30));
+                        log_printf("favorites: %s %s", on ? "added" : "removed", sh);
+                    }
+                    toast_until = osGetTime() + 2500;
+                } else if (pick == 1) {
+                    bool on = chan_fav_toggle(cid);
+                    snprintf(toast, sizeof(toast), on ? "\xE2\x98\x85 CH %s is a favorite channel" : "CH %s is no longer a favorite", cdial);
+                    toast_until = osGetTime() + 2500;
+                    log_printf("favorites: channel %s %s", cid, on ? "added" : "removed");
+                    save_at = osGetTime() + 500;
+                }
+            }
+            if (pick != 2) { /* (favorites done above, or cancelled) */ }
+            else if (pr->kid || ctl_locked) { snprintf(toast, sizeof(toast), pr->kid ? "Kid profile - ask a grown-up" : "Controls locked - L + R + Y to unlock"); toast_until = osGetTime() + 1800; }
+            else if (guide_n <= 1) { snprintf(toast, sizeof(toast), "That's the last channel - it stays"); toast_until = osGetTime() + 1800; }
+            else if (i >= 0 && i < guide_n && !strcmp(guide[i].id, cid)) {
+                {
+                    snprintf(toast, sizeof(toast), "CH %s hidden - Settings > APP > Profile brings it back", guide[i].dial);
                     toast_until = osGetTime() + 1800;
                     list_set(pr, guide[i].id, true);
                     LightLock_Lock(&dlock);                  // gone from the guide right away (the full rebuild follows)
@@ -3547,13 +4279,23 @@ int main(void) {
             }
             down &= ~KEY_X;                                            // (not the OSD toggle)
         }
-        if ((down & KEY_Y) && cfg_mode == 0) player_set_paused(!player_paused());
+        if ((down & KEY_Y) && link_active()) link_cmd("PAUSE", link_host_paused() ? "0" : "1");
+        else if ((down & KEY_Y) && cfg_mode == 0) player_set_paused(!player_paused());
         if (tab == TAB_NOW) {                            // NOW: Up/Down preview other channels, A watches
             if (guide_n && (repeat & (KEY_DUP | KEY_DDOWN))) {
                 int b = now_sel >= 0 ? now_sel : (tuned >= 0 ? tuned : 0);
                 b += (repeat & KEY_DDOWN) ? 1 : -1;          // down = next channel in the list
                 now_sel = (b % guide_n + guide_n) % guide_n;
                 sfx_play(SFX_CLICK);
+            }
+        } else if (TAB_IS_TV) {                         // TV tab: Up/Down choose a set or room, A puts the TV on it
+            char vn[LINK_MAX_VIEWS][40]; int cur = 0;
+            int nv = link_views(vn, LINK_MAX_VIEWS, &cur);
+            if (nv) {
+                if (tv_sel < 0 || tv_sel >= nv) tv_sel = cur;
+                if (repeat & KEY_DUP) { tv_sel = (tv_sel + nv - 1) % nv; sfx_play(SFX_CLICK); }
+                if (repeat & KEY_DDOWN) { tv_sel = (tv_sel + 1) % nv; sfx_play(SFX_CLICK); }
+                if (down & KEY_A) { char a[8]; snprintf(a, sizeof(a), "%d", tv_sel); link_cmd("VIEW", a); sfx_play(SFX_FLIP); down &= ~KEY_A; }
             }
         } else if (tab == TAB_REMOTE || tab == TAB_STATS) {   // remote and stats: Up/Down change channel
             if (down & KEY_DUP) chan_step(+1);           // up = higher channel, like a TV
@@ -3648,12 +4390,14 @@ int main(void) {
             static bool wd_retuning;
             PlayerState ps = player_state();
             bool waiting = ps == PLAYER_CONNECTING || ps == PLAYER_BUFFERING;
+            bool failed = ps == PLAYER_ERROR;          // "Tuning failed": it used to just sit there (CH SIGNPOST)
             if (wd_seq != tune_seq) { wd_seq = tune_seq; wd_since = osGetTime(); if (!wd_retuning) wd_tries = 0; wd_retuning = false; }
-            if (!waiting || player_paused() || !wifi_ok) wd_since = osGetTime();
-            else if (osGetTime() - wd_since > 35000 && wd_tries < 2 && tuned >= 0) {
+            if ((!waiting && !failed) || player_paused() || !wifi_ok || link_active()) wd_since = osGetTime();
+            else if (osGetTime() - wd_since > (failed ? 8000u : 35000u) && wd_tries < (failed ? 3 : 2) && tuned >= 0) {
                 wd_tries++;
                 wd_retuning = true;
-                log_printf("ui: still tuning after 35 s - retuning (%d of 2)", wd_tries);
+                if (failed) log_printf("ui: tuning failed - trying again on its own (%d of 3)", wd_tries);
+                else log_printf("ui: still tuning after 35 s - retuning (%d of 2)", wd_tries);
                 tune_now(tuned);
             }
         }
@@ -3670,18 +4414,20 @@ int main(void) {
             if (ps == PLAYER_PLAYING && !player_paused() && player_audio_level() < 20) { if (!quiet_since) quiet_since = osGetTime(); }
             else quiet_since = 0;
             if (silent_ch || (quiet_since && osGetTime() - quiet_since > 6000)) { want = true; music = true; }
+            if (sleep_ended) want = false;               // the sleep timer ended: silence, not the waiting music on loop
+            if (link_active()) want = false;            // TV remote: the TV makes the sound
             muzak_request(want, music);
         }
 
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
         C2D_TextBufClear(tbuf);
         C2D_TargetClear(top, C2D_Color32(0, 0, 0, 0xFF));
-        C2D_SceneBegin(top);
+        scene_top(top);
         LightLock_Lock(&dlock);
         draw_top();
         LightLock_Unlock(&dlock);
         C2D_TargetClear(bot, COL_BG);
-        C2D_SceneBegin(bot);
+        scene_bot(bot);
         LightLock_Lock(&dlock);
         draw_tabs();
         draw_lock_tag();
@@ -3689,7 +4435,8 @@ int main(void) {
         else if (tab == TAB_NOW) draw_now();
         LightLock_Unlock(&dlock);
         if (tab == TAB_CHAT) draw_chat();
-        if (tab == TAB_STATS) draw_stats(); // takes the lock itself
+        if (TAB_IS_TV) draw_tv();
+        else if (tab == TAB_STATS) draw_stats(); // takes the lock itself
         if (tab == TAB_REMOTE) { LightLock_Lock(&dlock); draw_remote(); draw_dial_tip(); LightLock_Unlock(&dlock); }
 
         dim_frame(top, bot);
@@ -3708,6 +4455,7 @@ int main(void) {
     restore_screens();
     if (bright_touched && orig_top_raw && R_SUCCEEDED(gspLcdInit())) { GSPLCD_SetBrightnessRaw(GSPLCD_SCREEN_TOP, orig_top_raw); gspLcdExit(); }   // system brightness back
     if (player_ok) player_stop();                    // cancel the tape download first (instant)
+    link_exit();
     if (react_thread) { threadJoin(react_thread, U64_MAX); threadFree(react_thread); }
     if (worker_thread) { threadJoin(worker_thread, U64_MAX); threadFree(worker_thread); }
     if (player_ok) player_exit();
