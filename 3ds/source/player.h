@@ -27,6 +27,7 @@ typedef struct {
     char video_key[220];  // spelunkr.tv's id for the tape (reactions)
     double sched_ms;      // spelunkr schedule time (Unix ms) at start_pts
     char tape_url[700];         // the tape's archive.org address (captions)
+    u32  into_ms;         // how far into the program (ms) it already was at start_pts (0 = from its start)
 } ProgramInfo;
 
 typedef struct {
@@ -77,6 +78,7 @@ void player_set_volume(float gain);
 float player_volume(void);
 // Audio/video sync nudge in ms (+ shows video earlier), -300..300.
 void player_set_av_offset(int ms);
+void player_set_hd_slideshow(bool on);    // HD tapes that only fit as stills: false = sound only
 void player_set_auto_volume(bool on);
 void player_set_paused(bool paused);       // pause/resume what's playing (live: falls behind while paused)
 bool player_paused(void);
