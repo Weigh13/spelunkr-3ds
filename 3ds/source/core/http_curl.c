@@ -7,6 +7,10 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+#ifdef __3DS__
+#include <mbedtls/ssl.h>
+#include <mbedtls/x509_crt.h>
+#endif
 
 // Each app names itself (spelunkr's condition: a User-Agent containing "spelunkr").
 // The 3DS build uses this default; the PC and Switch builds pass their own with -D.
@@ -33,6 +37,7 @@ struct Http {
     struct Http* warm_hs[4];
     int warm_n, warm_ok;
     Fixed warm_f[4];
+    time_t last_use;        // when this client last started a request (idle connections go stale)
 };
 
 // The 3DS network service gives each socket tiny buffers by default, which
@@ -80,6 +85,15 @@ static size_t fixed_write(char* d, size_t sz, size_t n, void* u) {
     return add;
 }
 
+// Seconds since 1970 for a UTC date (mo 0-11), via days-from-civil (Howard Hinnant).
+static int64_t unix_seconds(int y, int mo, int d, int H, int M, int S) {
+    int yy = y - (mo < 2), era = (yy >= 0 ? yy : yy - 399) / 400;
+    unsigned yoe = (unsigned)(yy - era * 400), mp = (unsigned)((mo + 10) % 12);   // March = 0
+    unsigned doy = (153 * mp + 2) / 5 + (unsigned)d - 1, doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int64_t days = (int64_t)era * 146097 + (int64_t)doe - 719468;
+    return days * 86400 + H * 3600 + M * 60 + S;
+}
+
 static int64_t parse_http_date(const char* v) {
     // "Thu, 19 Nov 2026 22:31:07 GMT"
     static const char* mon[] = { "Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec" };
@@ -88,13 +102,13 @@ static int64_t parse_http_date(const char* v) {
     int mo = -1;
     for (int i = 0; i < 12; i++) if (!strncasecmp(ms, mon[i], 3)) mo = i;
     if (mo < 0) return 0;
-    // days since epoch (civil from days, Howard Hinnant)
-    int yy = y - (mo < 2), era = (yy >= 0 ? yy : yy - 399) / 400;
-    unsigned yoe = (unsigned)(yy - era * 400), mp = (unsigned)((mo + 10) % 12);   // March = 0
-    unsigned doy = (153 * mp + 2) / 5 + (unsigned)d - 1, doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    int64_t days = (int64_t)era * 146097 + (int64_t)doe - 719468;
-    return ((days * 86400) + H * 3600 + M * 60 + S) * 1000;
+    return unix_seconds(y, mo, d, H, M, S) * 1000;
 }
+
+// Real time minus the console's clock (s), from the last Date header any server sent.
+// Many 3DS clocks are set to local time (5 h off, here) or never set at all.
+static volatile int32_t clock_fix_s;
+static volatile int clock_fix_known;
 
 static size_t header_cb(char* d, size_t sz, size_t n, void* u) {
     Http* h = u; size_t len = sz * n;
@@ -103,10 +117,47 @@ static size_t header_cb(char* d, size_t sz, size_t n, void* u) {
         memcpy(tmp, d + 5, k); tmp[k] = 0;
         char* p = tmp; while (*p == ' ') p++;
         int64_t t = parse_http_date(p);
-        if (t) h->server_ms = t;
+        if (t) {
+            h->server_ms = t;
+            clock_fix_s = (int32_t)(t / 1000 - (int64_t)time(NULL));
+            clock_fix_known = 1;
+        }
     }
     return len;
 }
+
+#ifdef __3DS__
+// HTTPS certificates have "valid from / until" dates, and mbedTLS checks them against
+// the console's clock. A 3DS clock set to local time (or never set) then rejects any
+// certificate renewed in the last few hours, or every certificate if it's years off:
+// audio.spelunkr.tv's new one (valid from 23:00 UTC) failed all evening on a console
+// 5 h behind UTC - no break music - and a badly set clock means "can't reach spelunkr.tv"
+// with working Wi-Fi. So the dates are checked against the servers' clock instead (the
+// Date header of any reply); before the first reply they aren't judged. The rest of the
+// check - a trusted chain, the right host name - is unchanged.
+static int tls_verify_cb(void* u, mbedtls_x509_crt* crt, int depth, uint32_t* flags) {
+    (void)u; (void)depth;
+    const uint32_t dates = MBEDTLS_X509_BADCERT_EXPIRED | MBEDTLS_X509_BADCERT_FUTURE;
+    if (!(*flags & dates)) return 0;
+    if (clock_fix_known) {
+        int64_t now = (int64_t)time(NULL) + clock_fix_s;
+        int64_t from = unix_seconds(crt->valid_from.year, crt->valid_from.mon - 1, crt->valid_from.day,
+                                    crt->valid_from.hour, crt->valid_from.min, crt->valid_from.sec);
+        int64_t to = unix_seconds(crt->valid_to.year, crt->valid_to.mon - 1, crt->valid_to.day,
+                                  crt->valid_to.hour, crt->valid_to.min, crt->valid_to.sec);
+        if (now + 3600 < from || now - 3600 > to) return 0;    // outside its dates by real time too: keep the error
+    }
+    static int told;
+    if (!told) { told = 1; log_printf("tls: the console clock is off (%+ld s) - certificate dates checked against the server clock", (long)clock_fix_s); }
+    *flags &= ~dates;
+    return 0;
+}
+static CURLcode ssl_ctx_cb(CURL* c, void* ssl_conf, void* u) {
+    (void)c; (void)u;
+    mbedtls_ssl_conf_verify((mbedtls_ssl_config*)ssl_conf, tls_verify_cb, NULL);
+    return CURLE_OK;
+}
+#endif
 
 // Optional (PC/Switch): one shared cache of DNS answers and TLS sessions for every
 // connection. A new connection to an archive.org server it has met before can then
@@ -149,6 +200,9 @@ static void common(Http* h, const char* url) {
     curl_easy_setopt(h->curl, CURLOPT_MAXCONNECTS, 1L);
     curl_easy_setopt(h->curl, CURLOPT_NOSIGNAL, 1L);
     if (h->ca[0]) curl_easy_setopt(h->curl, CURLOPT_CAINFO, h->ca);
+#ifdef __3DS__
+    curl_easy_setopt(h->curl, CURLOPT_SSL_CTX_FUNCTION, ssl_ctx_cb);   // certificate dates vs the real clock
+#endif
     curl_easy_setopt(h->curl, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(h->curl, CURLOPT_XFERINFOFUNCTION, progress_cb);
     curl_easy_setopt(h->curl, CURLOPT_XFERINFODATA, h);
@@ -156,6 +210,13 @@ static void common(Http* h, const char* url) {
     curl_easy_setopt(h->curl, CURLOPT_SOCKOPTFUNCTION, sockopt_cb);
     curl_easy_setopt(h->curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
     curl_easy_setopt(h->curl, CURLOPT_TCP_KEEPALIVE, 1L);
+    // A connection left idle while the buffer was full (20-30 s between refills) can be dead
+    // without curl knowing: archive.org's front ends drop idle clients. Reusing one cost a
+    // LOW_SPEED timeout (8 s of nothing, then "Lost the signal") in the Switch logs of
+    // 2026-12-02; after a long idle a fresh connection (about 0.3 s) is the safe bet.
+    time_t now = time(NULL);
+    if (h->last_use && now - h->last_use >= 18) curl_easy_setopt(h->curl, CURLOPT_FRESH_CONNECT, 1L);
+    h->last_use = now;
     h->err[0] = 0;
 }
 
@@ -387,7 +448,13 @@ void http_warm_begin(Http** hs, int n, const char* url) {
     if (!a || n < 2) return;
     if (!a->multi && !(a->multi = curl_multi_init())) return;
     curl_multi_setopt(a->multi, CURLMOPT_MAXCONNECTS, 3L);
-    a->warm_n = 0; a->warm_ok = 1;
+    // A warm-up left over from the last tape (tuned away mid-handshake) is still in the
+    // multi handle: take it out first. Left in, it kept running against the old server and
+    // the next tape's first parallel read waited on it, then failed with "Timeout was
+    // reached" (Switch log 2026-12-01: every re-tune of a channel whose index came from the card).
+    for (int i = 0; i < a->warm_n; i++) curl_multi_remove_handle(a->multi, a->warm_hs[i]->curl);
+    for (int i = 1; i < n && i < 4 && hs[i]; i++) curl_multi_remove_handle(a->multi, hs[i]->curl);
+    a->warm_n = 0; a->warm_ok = 1; a->warming = 0; a->warmed = 0;
     for (int i = 1; i < n && i < 4 && hs[i]; i++) {
         a->warm_f[i].p = warm_sink; a->warm_f[i].len = 0; a->warm_f[i].cap = sizeof(warm_sink);
         common(hs[i], url);
@@ -448,6 +515,9 @@ int http_range_par(Http** hs_in, int want_n, const char* url, uint64_t off, void
         uint32_t l = i < n - 1 ? part : len - part * (uint32_t)(n - 1);
         f[i].p = (uint8_t*)buf + (size_t)part * i; f[i].len = 0; f[i].cap = l;
         snprintf(range[i], sizeof(range[i]), "%llu-%llu", (unsigned long long)o, (unsigned long long)(o + l - 1));
+        if (i > 0) {                                    // still warming up (a cancelled wait)? it's ours now
+            if (!warm_done(a, hs_in[i]->curl, CURLE_ABORTED_BY_CALLBACK)) curl_multi_remove_handle(a->multi, hs_in[i]->curl);
+        } else curl_multi_remove_handle(a->multi, hs_in[i]->curl);
         common(hs_in[i], url);
         curl_easy_setopt(hs_in[i]->curl, CURLOPT_RANGE, range[i]);
         curl_easy_setopt(hs_in[i]->curl, CURLOPT_ACCEPT_ENCODING, NULL);
