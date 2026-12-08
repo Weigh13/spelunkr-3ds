@@ -29,10 +29,11 @@ static void grab(uint8_t* out, int ox, int oy, gfxScreen_t scr, int sw) {
     int bpp = fmt == GSP_RGBA8_OES ? 4 : fmt == GSP_BGR8_OES ? 3 : 2;
     if (!fb || fw < 240 || fh < sw) return;
     GSPGPU_InvalidateDataCache(fb, (u32)fw * fh * bpp);          // (the GPU wrote it, not the CPU)
+    int step = fh >= sw * 2 ? 2 : 1;                              // 800px top screen: every other column
     for (int y = 0; y < 240; y++) {
         uint8_t* o = out + ((size_t)(oy + y) * SHOT_W + ox) * 3;
         for (int x = 0; x < sw; x++, o += 3) {
-            const u8* p = fb + ((size_t)x * fw + (239 - y)) * bpp;
+            const u8* p = fb + ((size_t)x * step * fw + (239 - y)) * bpp;
             if (fmt == GSP_BGR8_OES) { o[0] = p[2]; o[1] = p[1]; o[2] = p[0]; }
             else if (fmt == GSP_RGBA8_OES) { o[0] = p[3]; o[1] = p[2]; o[2] = p[1]; }
             else {                                                // RGB565 (and close enough for the 16-bit others)
@@ -57,6 +58,13 @@ static void shot_job(void* arg) {
     mkdir(SHOT_DIR, 0777);
     char path[128];
     snprintf(path, sizeof(path), SHOT_DIR "/%s.png", j->name);
+    // Two shots in the same second got the same name, and the second replaced the first.
+    struct stat st;
+    size_t base = strlen(j->name);
+    for (int k = 2; k < 100 && stat(path, &st) == 0; k++) {
+        snprintf(j->name + base, sizeof(j->name) - base, "_%d", k);   // 2026-12-01_22-52-43_2
+        snprintf(path, sizeof(path), SHOT_DIR "/%s.png", j->name);
+    }
     FILE* f = z ? fopen(path, "wb") : NULL;
     u64 t_open = osGetTime();
     if (f) setvbuf(f, NULL, _IOFBF, 64 * 1024);       // big writes, like the index cache (it saves at 2+ MB/s)
