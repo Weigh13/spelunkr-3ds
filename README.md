@@ -6,7 +6,7 @@ A fan-made, unofficial New 3DS app for **[spelunkr.tv](https://spelunkr.tv)**, c
 
 **Not made by or affiliated with spelunkr.tv.** All channels and programming belong to spelunkr.tv. Watch it on the web at **https://spelunkr.tv**.
 
-**On a Switch?** There's **[SPELUNKR for Switch](https://github.com/Weigh13/spelunkr-switch)** too, and your 3DS can be its remote.
+**On a Switch or PC?** There's **[SPELUNKR for Switch](https://github.com/Weigh13/spelunkr-switch)** and **[SPELUNKR for PC](https://github.com/Weigh13/spelunkr-pc)** (Windows and Linux) too, and your 3DS can be their remote.
 
 <p align="center"><a href="https://www.youtube.com/@thelogicalshaman"><img src="docs/youtube-thumbnail.png" alt="SPELUNKR for 3DS: cable TV on your 3DS" width="640"></a></p>
 
@@ -18,14 +18,14 @@ A fan-made, unofficial New 3DS app for **[spelunkr.tv](https://spelunkr.tv)**, c
 
 - **Favorites:** press **X** on a channel in the guide for a menu: favorite the show (every episode gets a gold star, and a bulletin tells you when it comes on), favorite the channel (a star next to it in the guide), or hide the channel.
 - **Sharper picture:** the top screen now runs in the New 3DS's 800-pixel-wide mode, so tapes keep twice the detail across (3D is off).
-- **TV remote for SPELUNKR on PC / [Switch](https://github.com/Weigh13/spelunkr-switch):** Settings > APP > TV remote. Pair with the 4-digit code shown on the TV, then change channels, volume, captions and zoom from your 3DS, send reactions, and see what's on.
+- **TV remote for SPELUNKR on [PC](https://github.com/Weigh13/spelunkr-pc) / [Switch](https://github.com/Weigh13/spelunkr-switch):** Settings > APP > TV remote. Pair with the 4-digit code shown on the TV, then change channels, volume, captions and zoom from your 3DS, send reactions, and see what's on.
 - **Reactions** now use Twemoji art and float over the picture.
 - **Settings reorganized** into PICTURE, SOUND, WATCH and APP, with a description of each setting on the top screen.
 - **Fixes:** sound no longer drifts ahead of the picture on tapes with gaps in their audio, more memory for HD tapes, much less buffering with the TV remote on, channels that fail to tune try again by themselves, plus lots of smaller fixes.
 
 **Updating from v1.1:** Settings > APP > Updates.
 
-**Out now:** [SPELUNKR for Switch](https://github.com/Weigh13/spelunkr-switch). Pair your 3DS as its remote in Settings > APP > TV remote. PC is coming soon.
+**Out now:** [SPELUNKR for Switch](https://github.com/Weigh13/spelunkr-switch) and [SPELUNKR for PC](https://github.com/Weigh13/spelunkr-pc). Pair your 3DS as their remote in Settings > APP > TV remote.
 
 ## Features
 - Every spelunkr.tv channel, live and in sync with the website
