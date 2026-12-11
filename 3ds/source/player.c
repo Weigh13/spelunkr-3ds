@@ -633,6 +633,7 @@ static int dts_n;
 static u32 feed_count, out_delay = 0xFFFFFFFF;   // frames fed before the first came out (B-frame delay)
 static u32 holdback_known;                        // last measured hold-back on this channel (used until re-measured)
 static u32 frames_dropped_late, frames_dup;
+static u32 frames_out_late, ring_full_n, field_stops;   // (choppy-tape clues for the 5 s stats line)
 static u32 frames_thinned;                   // 50/60 fps tapes: frames skipped before decoding (nothing depends on them)
 static s32 thin_last_pts = -100000;          // ...time of the last frame fed to the decoder
 static double keep_last_t = -1e9;            // ...display time of the last frame kept for the screen
@@ -809,6 +810,7 @@ static void assign_time(int slot) {
     slots[slot].t = t;
     slots[slot].used = true;
     slots[slot].shown = false;
+    if (t + VIDEO_EARLY_MS < (double)audio_clock_peek()) frames_out_late++;   // came out after its moment
 }
 
 // Releases the waiting frame that comes first in display order.
@@ -957,6 +959,134 @@ static bool try_big_decoder(int want) {
     return false;
 }
 
+// The decoder takes one picture per call. Handed more, it decodes the first and answers
+// "not all of the input was processed" (MVD_STATUS_INCOMPLETEPROCESSING, with how much is
+// left), which counts as success, so the rest was silently dropped. Interlaced tapes code
+// each frame as two field pictures in one unit, so every second field never reached the
+// decoder: about half the frames came out, all green (CH FINAL FRONTIER's Star Trek Saga
+// tape: Main profile 720x480, bottom field first, one slice per field). Feed the rest until
+// the decoder has taken it all. Units holding one picture (every progressive tape) take
+// the single call they always did.
+static u8* unit_keep; static u32 unit_keep_n;
+static bool fields_logged;
+static bool at_start_code(const u8* d, u32 i, u32 len) {
+    return i + 3 <= len && !d[i] && !d[i + 1] && (d[i + 2] == 1 || (i + 4 <= len && !d[i + 2] && d[i + 3] == 1));
+}
+// Test 2: the decoder took both fields in one call without complaint (no "not all processed"),
+// yet still made ~13 frames a second, green. So hand it one field per call: a unit with more
+// than one picture slice is cut before each slice after the first (anything ahead of the
+// first slice - SEI, delimiters - goes with it). The first few such units of each tape log
+// what the decoder answered to each part, so the next log says what it makes of fields.
+static int split_diag;
+static Result mvd_process_split(u32 len, const u32* cut, int ncut, int* slot, bool* delivered) {
+    if (unit_keep_n < len) {
+        u8* k = realloc(unit_keep, len);
+        if (!k) return mvdstdProcessVideoFrame(mvd_in, len, 0, NULL);
+        unit_keep = k; unit_keep_n = len;
+    }
+    memcpy(unit_keep, mvd_in, len);
+    Result r = 0;
+    char diag[480]; int dn = 0;
+    diag[0] = 0;
+    // Test 3 (test 2's log): the decoder answers a field with "frame ready" (0x17003) and the
+    // amount it did NOT take yet - often all of it. It wants the finished picture collected
+    // first, then the same data again. Test 2 moved on instead, so fields were lost (blocky,
+    // a frame every few seconds). Now: collect the picture (render it into a free slot) and
+    // hand the decoder the untaken part again, until it has taken the whole field.
+    for (int k = 0; k <= ncut; k++) {
+        u32 a = k ? cut[k - 1] : 0, b = k < ncut ? cut[k] : len, pos = a;
+        int stalls = 0;
+        for (int tries = 0; tries < 8 && pos < b; tries++) {
+            if (slot && slot_written(*slot)) {        // a finished frame is waiting in the slot: pass it on
+                int s = -1;
+                for (int i = 0; i < NSLOTS; i++) if (i != *slot && !slots[i].used && slots[i].buf) { s = i; break; }
+                if (s < 0) { field_stops++; break; }   // (nowhere for the next one: stop here)
+                deliver_frame(*slot); *delivered = true; *slot = s; mark_slot(s);
+            }
+            u32 n = b - pos;
+            memmove(mvd_in, unit_keep + pos, n);
+            GSPGPU_FlushDataCache(mvd_in, n);
+            MVDSTD_ProcessNALUnitOut out;
+            memset(&out, 0, sizeof(out));
+            r = mvdstdProcessVideoFrame(mvd_in, n, 0, &out);
+            u32 rem = out.remaining_size <= n ? out.remaining_size : 0;   // (once it said 4294967154: means none)
+            bool ready = r == MVD_STATUS_FRAMEREADY;
+            if (ready && slot && !slot_written(*slot)) mvd_render();      // collect the picture it has
+            if (split_diag < 6 && dn < (int)sizeof(diag) - 48)
+                dn += snprintf(diag + dn, sizeof(diag) - dn, " [%lu B: %05lX left %lu%s]", (unsigned long)n, (unsigned long)r & 0xFFFFF,
+                               (unsigned long)rem, slot && slot_written(*slot) ? " frame" : "");
+            if (R_FAILED(r) || !rem) break;
+            if (rem == n && !(slot && slot_written(*slot))) {          // took nothing and gave nothing
+                if (++stalls > 2) break;
+                if (slot) mvd_render();
+            }
+            pos = b - rem;
+        }
+        if (R_FAILED(r)) break;
+    }
+    memcpy(mvd_in, unit_keep, len);
+    GSPGPU_FlushDataCache(mvd_in, len);
+    if (split_diag < 6) { split_diag++; log_printf("mvd: field unit fed in %d parts:%s", ncut + 1, diag); }
+    return r;
+}
+static Result mvd_process(u32 len, int* slot, bool* delivered) {
+    // Where does each picture slice start? (more than one = fields, or a frame in several slices)
+    u32 cut[15]; int ncut = 0, nvcl = 0;
+    for (u32 i = 0; i + 4 < len; i++) {
+        if (!at_start_code(mvd_in, i, len)) continue;
+        u32 h = mvd_in[i + 2] == 1 ? i + 3 : i + 4;
+        u8 t = mvd_in[h] & 0x1f;
+        if (t == 1 || t == 5) {
+            // a new picture starts where first_mb_in_slice is 0 (its first bit is 1: ue(v) == 0)
+            bool new_pic = nvcl == 0 || (h + 1 < len && (mvd_in[h + 1] & 0x80));
+            if (nvcl && new_pic && ncut < 15) cut[ncut++] = i;
+            nvcl++;
+        }
+        i = h;
+    }
+    if (ncut) return mvd_process_split(len, cut, ncut, slot, delivered);
+    MVDSTD_ProcessNALUnitOut out;
+    memset(&out, 0, sizeof(out));
+    Result r = mvdstdProcessVideoFrame(mvd_in, len, 0, &out);
+    if (r != MVD_STATUS_INCOMPLETEPROCESSING || out.remaining_size < 5 || out.remaining_size >= len) return r;
+    if (unit_keep_n < len) {
+        u8* k = realloc(unit_keep, len);
+        if (!k) return r;
+        unit_keep = k; unit_keep_n = len;
+    }
+    memcpy(unit_keep, mvd_in, len);                  // (the whole unit, put back afterwards for a second feed)
+    u32 left = out.remaining_size;
+    int calls = 1;
+    while (left >= 5 && left < len && calls < 16) {
+        u32 pos = len - left;
+        if (!at_start_code(unit_keep, pos, len)) {    // keep the next part starting on its start code
+            if (pos >= 3 && at_start_code(unit_keep, pos - 3, len)) pos -= 3;
+            else if (pos >= 4 && at_start_code(unit_keep, pos - 4, len)) pos -= 4;
+            else { while (pos + 3 < len && !at_start_code(unit_keep, pos, len)) pos++; if (pos + 3 >= len) break; }
+        }
+        if (slot && slot_written(*slot)) {           // a frame came out between pictures: pass it on
+            int s = -1;                               // (only with another slot to take the next one)
+            for (int i = 0; i < NSLOTS; i++) if (i != *slot && !slots[i].used && slots[i].buf) { s = i; break; }
+            if (s >= 0) { deliver_frame(*slot); *delivered = true; *slot = s; mark_slot(s); }
+        }
+        u32 n = len - pos;
+        memmove(mvd_in, unit_keep + pos, n);
+        GSPGPU_FlushDataCache(mvd_in, n);
+        memset(&out, 0, sizeof(out));
+        r = mvdstdProcessVideoFrame(mvd_in, n, 0, &out);
+        calls++;
+        if (R_FAILED(r) || r != MVD_STATUS_INCOMPLETEPROCESSING || out.remaining_size >= n) break;
+        left = out.remaining_size;
+    }
+    memcpy(mvd_in, unit_keep, len);
+    GSPGPU_FlushDataCache(mvd_in, len);
+    if (!fields_logged) {
+        fields_logged = true;
+        log_printf("mvd: this tape puts more than one picture in a unit (interlaced fields?) - fed in %d calls", calls);
+    }
+    return r;
+}
+
 // HD (above 720p): decode into the full-size probe buffer, then settle on
 // shrink (decoder outputs half size), slideshow (keyframes, halved on the CPU)
 // or audio only.
@@ -971,9 +1101,10 @@ static bool decode_hd(u32 len, bool vcl) {
     GSPGPU_FlushDataCache(mvd_in, len);
     mark_buf(pb);
     u64 t0 = svcGetSystemTick();
-    Result r = mvdstdProcessVideoFrame(mvd_in, len, 0, NULL);
+    bool hd_mid = false;
+    Result r = mvd_process(len, NULL, &hd_mid);
     if (R_FAILED(r)) { video_fault(r, "HD"); return true; }          // never feed an erroring decoder again
-    if (vcl && seg_first_au) { seg_first_au = false; r = mvdstdProcessVideoFrame(mvd_in, len, 0, NULL); if (R_FAILED(r)) { video_fault(r, "HD"); return true; } }
+    if (vcl && seg_first_au) { seg_first_au = false; r = mvd_process(len, NULL, &hd_mid); if (R_FAILED(r)) { video_fault(r, "HD"); return true; } }
     if (!MVD_CHECKNALUPROC_SUCCESS(r)) log_printf("mvd: HD process returned %08lX", (unsigned long)r);
     bool got = buf_written(pb);
     if (!got && vcl) { mvd_render(); got = buf_written(pb); }
@@ -1263,14 +1394,16 @@ static bool decode_unit(const Packet* p) {
     mark_slot(slot);
     if (vcl && timed) { dts_push(cur_pts); feed_count++; }
     u64 t0 = svcGetSystemTick();
-    Result r = mvdstdProcessVideoFrame(mvd_in, len, 0, NULL);
+    bool mid = false;                                // a frame came out between two pictures of this unit
+    Result r = mvd_process(len, &slot, &mid);
     if (R_FAILED(r)) { video_fault(r, ""); return true; }            // never feed an erroring decoder again
     if (vcl && seg_first_au) {                       // known MVD quirk: first frame twice
         seg_first_au = false;
-        r = mvdstdProcessVideoFrame(mvd_in, len, 0, NULL);
+        r = mvd_process(len, &slot, &mid);
         if (R_FAILED(r)) { video_fault(r, ""); return true; }
     }
     if (!MVD_CHECKNALUPROC_SUCCESS(r)) log_printf("mvd: process returned %08lX", (unsigned long)r);
+    if (mid) drain_pending = true;                   // (more may be waiting, as below)
     if (slot_written(slot)) {                        // frame came out while processing
         drain_pending = true;                        // there may be another one waiting
         deliver_frame(slot);
@@ -1289,6 +1422,7 @@ static void segment_start(const Packet* p) {
     if (sscanf((const char*)p->data, "%u\t%u\t%lf\t%lf\t%lf\t%lf\t%u\t%u", &w, &h, &fps, &seg_first, &seg_show, &seg_until, &dw, &dh) < 6) return;
 
     if (fps < 1) fps = 29.97;
+    fields_logged = false; split_diag = 0;
     seg_frame_ms = 1000.0 / fps;
     seg_frame_n = 0;
         thin_last_pts = -100000; keep_last_t = -1e9;
@@ -1375,7 +1509,9 @@ static void present(u32 now) {
     if (best != shown_slot) {
         // Display pacing: how evenly do new frames reach the screen?
         u64 t = osGetTime();
-        if (last_show_ms) {
+        // (A gap over 3 s is a tune, a pause or the console sleeping, not a stutter:
+        // it made logs read "frame gap avg 531134.7 max 11153404 ms". Start over.)
+        if (last_show_ms && t - last_show_ms < 3000) {
             u32 gap = (u32)(t - last_show_ms);
             show_gap_sum += gap; show_gap_n++;
             if (gap > show_gap_max) show_gap_max = gap;
@@ -1752,10 +1888,12 @@ void player_update(void) {
         vs_loop_max = loop_max; vs_slow_loops = slow_loops;
         if (state == PLAYER_PLAYING && timed) {
             static const char* hd_names[] = { "direct", "HD probe", "HD shrink", "HD slideshow", "audio only" };
-            log_printf("video: decoded %.1f/s (%.1f/s fed), shown %.1f/s, %u skipped, decoder %.1f ms, %ux%u -> %ux%u (%s), %u repeats dropped, %u late + %u thinned frames not decoded, hold-back %u",
+            log_printf("video: decoded %.1f/s (%.1f/s fed), shown %.1f/s, %u skipped, decoder %.1f ms, %ux%u -> %ux%u (%s), %u repeats dropped, %u late + %u thinned frames not decoded, hold-back %u | %u came out late, ring full %u, field stops %u",
                        vs_dec_fps, mvd_calls / secs, vs_show_fps, (unsigned)vs_late, vs_mvd_ms, vw, vh, dec_w, dec_h, hd_names[hd],
-                       (unsigned)frames_dup, (unsigned)frames_dropped_late, (unsigned)frames_thinned, out_delay == 0xFFFFFFFF ? 0u : (unsigned)out_delay);
+                       (unsigned)frames_dup, (unsigned)frames_dropped_late, (unsigned)frames_thinned, out_delay == 0xFFFFFFFF ? 0u : (unsigned)out_delay,
+                       (unsigned)frames_out_late, (unsigned)ring_full_n, (unsigned)field_stops);
             frames_dup = 0; frames_dropped_late = 0; frames_thinned = 0;
+            frames_out_late = 0; ring_full_n = 0; field_stops = 0;
             log_printf("audio: level rms %.0f peak %d - auto x%.1f, limiter allows x%.1f, applied x%.1f (volume x%.1f)",
                        vol_dbg_rms, vol_dbg_peak, vol_dbg_auto, vol_dbg_limit, vol_dbg_gain, vol_q8 / 256.0f);
             vs_resorted = frames_resorted - vs_resorted0;
@@ -1809,6 +1947,7 @@ static void video_main(void* arg) {
             if (p->type == 'S') segment_start(p);
             else if (!decode_unit(p)) {
                 if (drain_pending && free_slot() >= 0) continue;   // drained a frame: keep going
+                ring_full_n++;
                 break;                                             // frame ring full: wait for display
             }
             LightLock_Lock(&qlock);
