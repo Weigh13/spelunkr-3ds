@@ -248,10 +248,13 @@ static int play_tape(Run* r, Http* http, const TunerConfig* cfg, const char* src
         log_printf("tape: coded %ux%u, displayed as %ux%u", (unsigned)cw, (unsigned)ch, (unsigned)in->width, (unsigned)in->height);
     // The 3DS hardware decoder handles 8-bit 4:2:0 Baseline/Main/Extended/High. Other
     // variants (10-bit, 4:2:2, 4:4:4) can crash the system's decoder service, so
-    // those tapes play sound only.
+    // those tapes play sound only. Interlaced (field-coded) H.264 too where the
+    // player says so (3DS: the decoder makes about half the frames and they come
+    // out green - CH FINAL FRONTIER's Star Trek Saga tape, same on two consoles).
+    int interlace_bad = in->sps && !in->h264_progressive && cfg && cfg->progressive_only;
     int prof = in->h264_profile;
     int format_ok = !in->sps || ((prof == 66 || prof == 77 || prof == 88 || prof == 100) &&
-                                 in->h264_chroma == 1 && in->h264_bitdepth == 8);
+                                 in->h264_chroma == 1 && in->h264_bitdepth == 8 && !interlace_bad);
     if (in->sps)
         log_printf("tape: H.264 profile %d, chroma %s, %d-bit, %s%s", prof,
                    in->h264_chroma == 1 ? "4:2:0" : in->h264_chroma == 2 ? "4:2:2" : in->h264_chroma == 3 ? "4:4:4" : "mono",
@@ -261,6 +264,7 @@ static int play_tape(Run* r, Http* http, const TunerConfig* cfg, const char* src
     if (in->has_video && !video_ok) {
         log_printf("tape: video %ux%u over the %ux%u limit (or not H.264) - audio only", (unsigned)cw, (unsigned)ch, cfg ? cfg->max_width : 0, cfg ? cfg->max_height : 0);
         k->message(k->user, format_ok ? "This tape's video is too big for the 3DS - sound only."
+                          : interlace_bad ? "This tape's video is interlaced - the 3DS can't show it, so sound only."
                                       : "This tape's video format can't play on the 3DS - sound only.");
     }
     if (k->stats) k->stats(k->user, 0, in->width, in->height, video_ok);
