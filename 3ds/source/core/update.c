@@ -165,11 +165,12 @@ void upd_sha_hex(UpdSha* s, char out[65]) {
 const char* upd_install(Http* h, const UpdRelease* r, volatile uint32_t* done, volatile int* cancel) {
     static char msg[96];
     *done = 0;
-    char url[512];
+    static char url[2048];                                        // GitHub's signed storage address is ~900 characters: keep all of it
     if (http_resolve(h, r->url, url, sizeof(url)) < 0) {          // GitHub redirects to its file storage: go there directly
         log_printf("update: couldn't reach %s (%s)", r->url, http_error(h));
         return "Couldn't reach GitHub. Check Wi-Fi and try again.";
     }
+    log_printf("update: download address is %u characters", (unsigned)strlen(url));
     uint8_t* buf = malloc(CHUNK);
     if (!buf) return "Not enough memory to download the update.";
     Result rc = amInit();
@@ -193,6 +194,8 @@ const char* upd_install(Http* h, const UpdRelease* r, volatile uint32_t* done, v
             if (++fails > 3) { err = "The download kept failing. Try again later."; break; }
             log_printf("update: piece at %lu failed (%s), retrying", (unsigned long)off, http_error(h));
             svcSleepThread(1000 * 1000000LL);
+            if (http_resolve(h, r->url, url, sizeof(url)) < 0)      // ask GitHub for a fresh storage address (the old one may be refused or expired)
+                log_printf("update: couldn't refresh the download address (%s)", http_error(h));
             continue;
         }
         fails = 0;
