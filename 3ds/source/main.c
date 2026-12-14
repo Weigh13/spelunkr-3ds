@@ -149,6 +149,7 @@ static int   cfg_reacts = 1;        // show reactions floating over the picture
 static int   cfg_vcrfont = 0;       // 1 = VCR-style fonts, 0 = the system font (the default)
 static int   cfg_captions = 0;      // captions from the tape's archive.org subtitle file (when it has one)
 static int   cfg_hdslides = 1;      // HD tapes that only fit as stills: show them (1) or sound only (0)
+static int   cfg_leds = 1;          // status lights (power + Wi-Fi): 1 as normal, 0 off while SPELUNKR runs
 // The top screen runs in its 800x240 mode (New 3DS / New 2DS XL): every top-screen
 // drawing keeps its 400x240 layout, stretched 2x across by the view transform, so the
 // GPU samples the tape at 800 points per line - twice the detail of a 640-wide tape
@@ -422,6 +423,7 @@ static void config_load(void) {
         else if (!strncmp(line, "vcrfont2=", 9)) cfg_vcrfont = atoi(line + 9);   // (new name: Classic became the default)
         else if (!strncmp(line, "caps=", 5)) cfg_captions = atoi(line + 5);
         else if (!strncmp(line, "hdslides=", 9)) cfg_hdslides = atoi(line + 9);
+        else if (!strncmp(line, "leds=", 5)) cfg_leds = atoi(line + 5);
         else if (!strncmp(line, "link=", 5)) cfg_link = atoi(line + 5);
         else if (!strncmp(line, "linktok=", 8)) snprintf(cfg_link_tok, sizeof(cfg_link_tok), "%s", line + 8);
         else if (!strncmp(line, "linkip=", 7)) snprintf(cfg_link_ip, sizeof(cfg_link_ip), "%s", line + 7);
@@ -460,7 +462,7 @@ static void config_save(void) {
     FILE* f = fopen(CONFIG_PATH, "w");
     if (!f) return;
     fprintf(f, "server=%s:%d\nname=%s\nlast=%s\nmode=%s\nvolume=%.2f\navsync=%d\nbottom=%d\ntop=%d\nautovol=%d\nmuzak=%d\nstatic=%d\nstats=%d\nconns=%d\nkids=%d\nkidpin=%s\nkidlist=%s\nmzvol=%d\nstvol=%d\nfavs=%s\nremote=%d\ntips=%d\nbright=%d\nsfx=%d\nautoscroll=%d\n", cfg_host, cfg_port, cfg_name, cfg_last, cfg_mode == 1 ? "server" : "direct", cfg_volume, cfg_av_offset, cfg_bottom, cfg_top, cfg_autovol, cfg_muzak, cfg_static, cfg_stats, cfg_dual + 1, cfg_kids, cfg_kidpin, cfg_kidlist, cfg_mzvol, cfg_stvol, cfg_favs, cfg_remote, cfg_tips, cfg_bright, cfg_sfx, cfg_autoscroll);
-    fprintf(f, "prof_n=%d\nprof_cur=%d\nreacts=%d\ndialtip2=%d\nvcrfont2=%d\ncaps=%d\nhdslides=%d\nlink=%d\nlinktok=%s\nlinkip=%s\n", prof_n, prof_cur, cfg_reacts, cfg_dialtip, cfg_vcrfont, cfg_captions, cfg_hdslides, cfg_link, cfg_link_tok, cfg_link_ip);
+    fprintf(f, "prof_n=%d\nprof_cur=%d\nreacts=%d\ndialtip2=%d\nvcrfont2=%d\ncaps=%d\nhdslides=%d\nlink=%d\nlinktok=%s\nlinkip=%s\nleds=%d\n", prof_n, prof_cur, cfg_reacts, cfg_dialtip, cfg_vcrfont, cfg_captions, cfg_hdslides, cfg_link, cfg_link_tok, cfg_link_ip, cfg_leds);
     for (int i = 0; i < prof_n; i++) fprintf(f, "prof%d=%d|%s|%s\n", i, profiles[i].kid, profiles[i].name, profiles[i].list);
     for (int i = 0; i < prof_n; i++) if (strlen(profiles[i].favch) > 1) fprintf(f, "favch%d=%s\n", i, profiles[i].favch);
     fclose(f);
@@ -836,6 +838,7 @@ static void react_main(void* arg) {
 
 static void wifi_check(void);   // (defined with the music code; runs on this worker's loop)
 static void battery_check(void);
+static void leds_step(void);
 // ---- Bulletin queue: short news crawls posted from any thread, shown one at a
 // time (each for its own time) when nothing more urgent is on the crawl.
 #define BQ_MAX 6
@@ -1128,6 +1131,7 @@ static void direct_worker(void) {
             }
         }
         battery_check();                             // (every 30 s, off the screen thread: it asks a system service)
+        leds_step();                                 // status lights off, if chosen (every 10 s; sleep turns them on)
         update_step(h);                              // newest release on GitHub; installs when asked
         u64 now = osGetTime();
         bool did = false;
@@ -1529,6 +1533,7 @@ static int tuned = -1;        // channel actually streaming
 static u64 vol_osd_until;     // show the volume overlay until this time
 static volatile int wifi_ok = 1;
 static volatile int wifi_came_back;
+static u64 wake_wait_since;           // woke up with no Wi-Fi yet: tune back in when it returns (not twice)
 static char toast[64];
 static u64 toast_until;
 static u64 sync_osd_until;    // show the A/V sync overlay until this time
@@ -2085,7 +2090,7 @@ static void draw_top(void) {
     else if (upd_state == UPD_AVAILABLE && st == PLAYER_PLAYING && (!upd_seen_at || osGetTime() - upd_seen_at < 25000)) {
         if (!upd_seen_at) upd_seen_at = osGetTime();   // a new version: say so for 25 s, once per launch
         char m[120];
-        if (upd_is_cia()) snprintf(m, sizeof(m), "UPDATE: SPELUNKR %s is out - press SELECT, then APP > Updates to install it.", upd_rel.tag);
+        if (upd_is_cia()) snprintf(m, sizeof(m), "UPDATE: SPELUNKR %s is out - press SELECT to install it.", upd_rel.tag);
         else snprintf(m, sizeof(m), "UPDATE: SPELUNKR %s is out - get it at " UPD_PAGE, upd_rel.tag);
         bulletin(crawl_y, m);
     }
@@ -3196,7 +3201,7 @@ static void update_run(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
         choose(top, bot, "Update available", body, "OK", NULL, NULL);
         return;
     }
-    snprintf(body, sizeof(body), "Download and install SPELUNKR %s (%.1f MB)? The channel stops while it installs. Afterwards the app closes: open it again from the HOME Menu.", upd_rel.tag, upd_rel.size / 1048576.0);
+    snprintf(body, sizeof(body), "Download and install SPELUNKR %s (%.1f MB)? The channel stops while it installs, then SPELUNKR restarts on its own with the new version.", upd_rel.tag, upd_rel.size / 1048576.0);
     if (choose(top, bot, "Install update", body, "Install", NULL, "Not now") != KEY_A) return;
     log_printf("ui: installing update %s", upd_rel.tag);
     player_stop();                                   // the whole connection goes to the download
@@ -3221,8 +3226,33 @@ static void update_run(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
         C3D_FrameEnd(0);
     }
     if (upd_state == UPD_DONE) {
-        snprintf(body, sizeof(body), "SPELUNKR %s is installed. Press A to close the app, then open it again from the HOME Menu.", upd_rel.tag);
-        choose(top, bot, "Update installed", body, "Close SPELUNKR", NULL, NULL);
+        // v1.2.2: restart into the new version on our own (like other apps' in-app updates):
+        // a short countdown, then the app closes and libctru's aptExit jumps straight back
+        // to this title (aptSetChainloaderToSelf), which now runs the version just installed.
+        // A or START restarts at once. If the jump doesn't happen the app just closes, as before.
+        log_printf("update: %s installed - restarting into it", upd_rel.tag);
+        u64 until = osGetTime() + 5000;
+        while (aptMainLoop()) {
+            hidScanInput();
+            u64 now = osGetTime();
+            if (now >= until || (hidKeysDown() & (KEY_A | KEY_START))) break;
+            int secs = (int)((until - now + 999) / 1000);
+            C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+            C2D_TextBufClear(tbuf);
+            C2D_TargetClear(top, COL_BG);
+            scene_top(top);
+            text(200, 40, 1.0f, COL_ACCENT, C2D_AlignCenter, 0, "SPELUNKR");
+            text(200, 90, 0.6f, COL_TEXT, C2D_AlignCenter, 0, "%s is installed", upd_rel.tag);
+            text(200, 130, 0.9f, COL_ACCENT, C2D_AlignCenter, 0, "Restarting in %d", secs);
+            rect(50, 170, 300, 8, COL_PANEL);
+            rect(52, 172, 296 * (float)(until - now) / 5000.0f, 4, COL_ACCENT);
+            C2D_TargetClear(bot, COL_PANEL);
+            scene_bot(bot);
+            text(160, 100, 0.5f, COL_TEXT, C2D_AlignCenter, 0, "A: restart now");
+            dim_frame(top, bot);
+            C3D_FrameEnd(0);
+        }
+        aptSetChainloaderToSelf();
         upd_exit = 1;
     } else {
         choose(top, bot, "The update didn't install", upd_err ? upd_err : "Something went wrong. Try again later.", "OK", NULL, NULL);
@@ -3421,6 +3451,82 @@ static void battery_check(void) {
     if (R_SUCCEEDED(PTMU_GetBatteryLevel(&l))) batt_lvl = l;
     if (R_SUCCEEDED(PTMU_GetBatteryChargeState(&c))) batt_chg = c;
     ptmuExit();
+}
+
+// Status lights: Settings > WATCH > Status lights. "Off" fades the power light and turns
+// the Wi-Fi light off while SPELUNKR runs (nice in a dark room); quitting puts them back.
+// mcu::HWC is opened just for each call and closed again (the HOME lesson: never hold a
+// system service). Commands 6 (power light state: 0 normal, 3 off) and 7 (Wi-Fi light
+// on/off) are sent by hand so we don't depend on libctru's changing enum names.
+// The system turns the power light back on after sleep, so the worker re-applies "off"
+// every 10 s. With the battery nearly flat (and not charging) the lights go back to
+// normal so the red low-battery warning can show.
+static volatile int leds_dirty = 1;
+static bool leds_are_off;
+static u8 led_bright_orig; static bool led_bright_saved;
+// Register 0x28 (status-light brightness, as Luma's Rosalina "toggle LEDs" uses): 0 darkens the
+// power and Wi-Fi lights for good - the system flashes the Wi-Fi light on with network traffic
+// (1.2.2 test: yellow blinks every few seconds), but only switches it on/off, never the brightness.
+static Result mcu_reg(bool write, u8 reg, u8* v) {
+    Handle h = 0;
+    Result r = srvGetServiceHandle(&h, "mcu::HWC");
+    if (R_FAILED(r)) return r;
+    u32* c = getThreadCommandBuffer();
+    c[0] = IPC_MakeHeader(write ? 2 : 1, 2, 2);
+    c[1] = reg;
+    c[2] = 1;
+    c[3] = IPC_Desc_Buffer(1, write ? IPC_BUFFER_R : IPC_BUFFER_W);
+    c[4] = (u32)v;
+    r = svcSendSyncRequest(h);
+    if (R_SUCCEEDED(r)) r = (Result)c[1];
+    svcCloseHandle(h);
+    return r;
+}
+static Result mcu_cmd(u32 cmd, u32 arg) {
+    Handle h = 0;
+    Result r = srvGetServiceHandle(&h, "mcu::HWC");
+    if (R_FAILED(r)) return r;
+    u32* c = getThreadCommandBuffer();
+    c[0] = IPC_MakeHeader(cmd, 1, 0);
+    c[1] = arg;
+    r = svcSendSyncRequest(h);
+    if (R_SUCCEEDED(r)) r = (Result)c[1];
+    svcCloseHandle(h);
+    return r;
+}
+static void leds_set(bool off) {
+    Result a = mcu_cmd(6, off ? 3 : 0);              // power light: fade off / back to normal
+    Result b = mcu_cmd(7, off ? 0 : 1);              // Wi-Fi light
+    if (off && !led_bright_saved) {
+        u8 v = 0;
+        Result rr = mcu_reg(false, 0x28, &v);
+        if (R_SUCCEEDED(rr) && v) { led_bright_orig = v; led_bright_saved = true; log_printf("leds: light brightness was %u", (unsigned)v); }
+        else if (R_SUCCEEDED(rr)) log_printf("leds: light brightness already 0 - leaving it alone");
+        else log_printf("leds: couldn't read the light brightness (%08lX)", (unsigned long)rr);
+    }
+    if (led_bright_saved) {
+        u8 v = off ? 0 : led_bright_orig;
+        Result rw = mcu_reg(true, 0x28, &v);
+        if (R_FAILED(rw)) log_printf("leds: brightness write failed (%08lX)", (unsigned long)rw);
+    }
+    if (off != leds_are_off || R_FAILED(a) || R_FAILED(b)) {
+        if (R_FAILED(a) || R_FAILED(b)) log_printf("leds: %s failed (power %08lX, Wi-Fi %08lX)", off ? "off" : "on", (unsigned long)a, (unsigned long)b);
+        else log_printf("leds: status lights %s", off ? "off" : "back on");
+    }
+    leds_are_off = off && R_SUCCEEDED(a);
+}
+static void leds_step(void) {                        // worker thread
+    static u64 last;
+    static bool failed;
+    if (away_since || failed) return;               // asleep / in the HOME Menu: leave the lights alone
+    u64 now = osGetTime();
+    if (!leds_dirty && now - last < 10000) return;
+    leds_dirty = 0; last = now;
+    bool low = batt_lvl <= 1 && !batt_chg;
+    bool want_off = !cfg_leds && !low;
+    if (!want_off && !leds_are_off) return;           // nothing of ours to undo
+    leds_set(want_off);
+    if (want_off && !leds_are_off) failed = true;     // no access to mcu::HWC (old .3dsx loader?): stop trying
 }
 
 static void muzak_main(void* arg) {
@@ -3737,7 +3843,7 @@ static void show_tips(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
 static void settings_menu(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
     static const char* BOT[] = { "On", "Dim", "Off when idle" };
     static const char* MUS[] = { "Off", "Smooth jazz", "Chill chiptune", "Elevator muzak" };
-    enum { S_BOTTOM, S_TOP, S_SLEEP, S_AUTOVOL, S_MUSIC, S_MZVOL, S_STATIC, S_SFX, S_SCROLL, S_NET, S_KIDS, S_STATS, S_TIPS, S_ABOUT, S_REACTS, S_FONT, S_UPDATE, S_CAPS, S_HDSLIDE, S_LINK, S_N };
+    enum { S_BOTTOM, S_TOP, S_SLEEP, S_AUTOVOL, S_MUSIC, S_MZVOL, S_STATIC, S_SFX, S_SCROLL, S_NET, S_KIDS, S_STATS, S_TIPS, S_ABOUT, S_REACTS, S_FONT, S_UPDATE, S_CAPS, S_HDSLIDE, S_LINK, S_LEDS, S_N };
     // Four pages (L/R or tap a page name). The top screen explains whichever setting is
     // highlighted, so nothing needs guessing.
     #define S_PAGES 4
@@ -3745,7 +3851,7 @@ static void settings_menu(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
     static const int PAGES[S_PAGES][6] = {                  // (-1 ends a shorter page)
         { S_TOP, S_BOTTOM, S_FONT, S_CAPS, S_REACTS, S_HDSLIDE },
         { S_AUTOVOL, S_MUSIC, S_MZVOL, S_STATIC, S_SFX, -1 },
-        { S_SLEEP, S_SCROLL, S_KIDS, S_STATS, S_NET, -1 },
+        { S_SLEEP, S_LEDS, S_SCROLL, S_KIDS, S_STATS, S_NET },
         { S_LINK, S_UPDATE, S_TIPS, S_ABOUT, -1, -1 },
     };
     static const char* HELP[S_N] = {
@@ -3769,8 +3875,17 @@ static void settings_menu(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
         /* S_CAPS    */ "Subtitles from the tape's archive.org page when it has them (about 1 in 3 tapes). Speech-to-text ones can be rough.",
         /* S_HDSLIDE */ "Some HD tapes are too big for the 3DS to play smoothly. On: show a new picture every few seconds. Off: play just their sound.",
         /* S_LINK    */ "Use this 3DS as the remote for SPELUNKR on your PC or Switch (same Wi-Fi). The first time, type the code the TV shows. While linked, this 3DS doesn't play.",
+        /* S_LEDS    */ "Off: the blue power light and the Wi-Fi light go dark while SPELUNKR runs, for watching in a dark room. They come back when you quit, or when the battery runs low.",
     };
     int page = 0, row_sel = 0, sel = PAGES[0][0];
+    // An update is out: SELECT goes straight to its install question (A installs). "Not now"
+    // carries on into Settings with APP > Updates highlighted, so it's one press away later.
+    if (upd_state == UPD_AVAILABLE && upd_is_cia()) {
+        update_run(top, bot);
+        if (upd_exit) return;
+        page = 3; row_sel = 1;                                  // APP page: TV remote, Updates, ...
+        hidScanInput();                                         // (the B that answered "Not now" doesn't close Settings too)
+    }
     if (!bottom_lit) { bottom_backlight(true); bottom_lit = true; }
     while (aptMainLoop()) {
         hidScanInput();
@@ -3805,6 +3920,7 @@ static void settings_menu(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
             else if (sel == S_FONT) cfg_vcrfont = !cfg_vcrfont;
             else if (sel == S_CAPS) { cfg_captions = !cfg_captions; log_printf("settings: captions %s", cfg_captions ? "on" : "off"); }
             else if (sel == S_HDSLIDE) { cfg_hdslides = !cfg_hdslides; player_set_hd_slideshow(cfg_hdslides); }
+            else if (sel == S_LEDS) { cfg_leds = !cfg_leds; leds_dirty = 1; log_printf("settings: status lights %s", cfg_leds ? "on" : "off"); }
             else if (sel == S_LINK && (d & (KEY_A | KEY_TOUCH | KEY_DLEFT | KEY_DRIGHT))) { cfg_link = !cfg_link; link_enable(cfg_link); }
             else if (sel == S_TIPS && (d & (KEY_A | KEY_TOUCH))) show_tips(top, bot);
             else if (sel == S_NET) { cfg_dual = (cfg_dual + 3 + dir) % 3; player_set_two_connections(cfg_dual); log_printf("settings: downloads now %d connection%s", cfg_dual + 1, cfg_dual ? "s" : ""); }
@@ -3850,10 +3966,10 @@ static void settings_menu(C3D_RenderTarget* top, C3D_RenderTarget* bot) {
         snprintf(mzv, sizeof(mzv), "%d of 10", cfg_mzvol);
         if (cfg_static) snprintf(stv, sizeof(stv), "%d of 10", cfg_stvol); else snprintf(stv, sizeof(stv), "Off");
         const char* labels[S_N] = { "Bottom screen", "Top brightness", "Sleep timer", "Auto volume", "Waiting music", "Music volume", "TV static",
-                                    "Sound effects", "Guide auto-scroll", "Downloads", "Profile", "Stats tab", "Show tips", "About SPELUNKR", "Reactions on screen", "Font", "Updates", "Captions", "HD slideshow", "TV remote" };
+                                    "Sound effects", "Guide auto-scroll", "Downloads", "Profile", "Stats tab", "Show tips", "About SPELUNKR", "Reactions on screen", "Font", "Updates", "Captions", "HD slideshow", "TV remote", "Status lights" };
         const char* vals[S_N] = { BOT[cfg_bottom % 3], topv, slv, cfg_autovol ? "On" : "Off", MUS[cfg_muzak % 4], mzv, stv,
                                   cfg_sfx ? "On" : "Off", cfg_autoscroll ? "On" : "Off", cfg_dual == 2 ? "3 connections" : cfg_dual == 1 ? "2 connections" : "1 connection",
-                                  prof_label, cfg_stats ? "On" : "Off", "A to open", "A to open", cfg_reacts ? "On" : "Off", cfg_vcrfont ? "VCR" : "Classic", updv, cfg_captions ? "On" : "Off", cfg_hdslides ? "On" : "Off (sound only)", linkv };
+                                  prof_label, cfg_stats ? "On" : "Off", "A to open", "A to open", cfg_reacts ? "On" : "Off", cfg_vcrfont ? "VCR" : "Classic", updv, cfg_captions ? "On" : "Off", cfg_hdslides ? "On" : "Off (sound only)", linkv, cfg_leds ? "On" : "Off while watching" };
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
         C2D_TextBufClear(tbuf);
         C2D_TargetClear(top, COL_BG);
@@ -4146,7 +4262,13 @@ int main(void) {
             guide_refresh_all("Wi-Fi back");         // what's on may have moved on while we were away
             log_printf("ui: Wi-Fi is back");
             if (!guide_loaded) want_guide = true;
-            if (tuned >= 0 && started && (player_state() == PLAYER_ERROR || player_buffering_ms() > 3000)) tune_now(tuned);
+            if (tuned >= 0 && started && (wake_wait_since || player_state() == PLAYER_ERROR || player_buffering_ms() > 3000)) tune_now(tuned);
+            wake_wait_since = 0;
+        }
+        if (wake_wait_since && osGetTime() - wake_wait_since > 15000) {   // Wi-Fi still not back: try anyway
+            wake_wait_since = 0;
+            log_printf("ui: no Wi-Fi 15 s after waking - tuning in anyway");
+            if (tuned >= 0 && started) tune_now(tuned);
         }
         // HOME button: the system's own HOME handling froze the console while
         // the video decoder was busy. HOME is held back; when pressed, the app
@@ -4175,6 +4297,7 @@ int main(void) {
             LightLock_Unlock(&mz_lock);
             mz_pause = false;
             apply_screens();
+            leds_dirty = 1;
             came_back = 0; away_since = 0;
             if (tuned >= 0 && started) tune_now(tuned);
             continue;
@@ -4189,8 +4312,22 @@ int main(void) {
             LightLock_Lock(&mz_lock);
             muzak_rearm();                               // DSP buffers don't survive sleep
             LightLock_Unlock(&mz_lock);
-            if (tuned >= 0 && started) tune_now(tuned);  // rejoin live with a fresh decoder + connection
+            // Rejoin live with a fresh decoder + connection - once. Waking drops Wi-Fi for a few
+            // seconds; tuning before it's back failed ("Could not resolve host") and the Wi-Fi-back
+            // check tuned a second time. So with no Wi-Fi yet, the Wi-Fi-back check does the tune.
+            if (tuned >= 0 && started) {
+                bool assoc = false;
+                u32 ws = 0;
+                if (R_SUCCEEDED(acInit())) { if (R_SUCCEEDED(ACU_GetWifiStatus(&ws))) assoc = ws != 0; acExit(); }
+                if (assoc && gethostid() != 0) tune_now(tuned);
+                else {
+                    log_printf("ui: woke up without Wi-Fi - tuning in when it's back");
+                    wifi_ok = 0;                         // so the Wi-Fi check reports it coming back
+                    wake_wait_since = osGetTime();
+                }
+            }
             apply_screens();                             // the system resets backlights on wake
+            leds_dirty = 1;                              // ...and the power light
         }
         // The guide changed under us (kid mode filter): follow the tuned channel by id,
         // or switch to the first allowed channel if it's no longer listed.
@@ -4458,6 +4595,7 @@ int main(void) {
     link_exit();
     if (react_thread) { threadJoin(react_thread, U64_MAX); threadFree(react_thread); }
     if (worker_thread) { threadJoin(worker_thread, U64_MAX); threadFree(worker_thread); }
+    if (leds_are_off) leds_set(false);              // status lights back as they were
     if (player_ok) player_exit();
     if (net_ok) net_exit();
     if (ndsp_ok) ndspExit();

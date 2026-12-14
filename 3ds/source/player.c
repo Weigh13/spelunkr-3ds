@@ -634,6 +634,7 @@ static u32 feed_count, out_delay = 0xFFFFFFFF;   // frames fed before the first 
 static u32 holdback_known;                        // last measured hold-back on this channel (used until re-measured)
 static u32 frames_dropped_late, frames_dup;
 static u32 frames_out_late, ring_full_n, field_stops;   // (choppy-tape clues for the 5 s stats line)
+static u32 units_refed, dts_trimmed;         // (v1.2.2: frames handed back by the decoder and fed again; stale times dropped)
 static u32 frames_thinned;                   // 50/60 fps tapes: frames skipped before decoding (nothing depends on them)
 static s32 thin_last_pts = -100000;          // ...time of the last frame fed to the decoder
 static double keep_last_t = -1e9;            // ...display time of the last frame kept for the screen
@@ -791,6 +792,17 @@ static void clear_slots(void) {
 static void assign_time(int slot) {
     s32 d;
     slots[slot].pending = false;
+    // v1.2.2: every frame fed leaves a time here and every frame out takes the earliest. If a
+    // frame goes in but never comes out, its time stays behind, and from then on every frame
+    // takes a time a frame too early - "came out late" over and over (B-frame tapes, 1.2.1
+    // logs: ~140 a 5 s). In step, the queue holds hold-back + 1 times; more than hold-back + 3
+    // means some were left behind: drop the oldest down to hold-back + 1.
+    if (out_delay != 0xFFFFFFFF && dts_n > (int)out_delay + 3) {
+        int drop = dts_n - ((int)out_delay + 1);
+        memmove(dts_q, dts_q + drop, (dts_n - drop) * sizeof(s32));
+        dts_n -= drop;
+        dts_trimmed += drop;
+    }
     if (!dts_pop(&d)) { frames_dup++; slots[slot].used = false; return; }     // a repeat: no input left for it
     if (out_delay == 0xFFFFFFFF) { out_delay = feed_count ? feed_count - 1 : 0; holdback_known = out_delay; }
     // Output is display order and takes the earliest input time; B-frame
@@ -978,7 +990,7 @@ static bool at_start_code(const u8* d, u32 i, u32 len) {
 // first slice - SEI, delimiters - goes with it). The first few such units of each tape log
 // what the decoder answered to each part, so the next log says what it makes of fields.
 static int split_diag;
-static Result mvd_process_split(u32 len, const u32* cut, int ncut, int* slot, bool* delivered) {
+static Result mvd_process_split(u32 len, const u32* cut, int ncut, int* slot, bool* delivered, u32 start) {
     if (unit_keep_n < len) {
         u8* k = realloc(unit_keep, len);
         if (!k) return mvdstdProcessVideoFrame(mvd_in, len, 0, NULL);
@@ -994,7 +1006,7 @@ static Result mvd_process_split(u32 len, const u32* cut, int ncut, int* slot, bo
     // a frame every few seconds). Now: collect the picture (render it into a free slot) and
     // hand the decoder the untaken part again, until it has taken the whole field.
     for (int k = 0; k <= ncut; k++) {
-        u32 a = k ? cut[k - 1] : 0, b = k < ncut ? cut[k] : len, pos = a;
+        u32 a = k ? cut[k - 1] : start, b = k < ncut ? cut[k] : len, pos = a;
         int stalls = 0;
         for (int tries = 0; tries < 8 && pos < b; tries++) {
             if (slot && slot_written(*slot)) {        // a finished frame is waiting in the slot: pass it on
@@ -1026,7 +1038,7 @@ static Result mvd_process_split(u32 len, const u32* cut, int ncut, int* slot, bo
     }
     memcpy(mvd_in, unit_keep, len);
     GSPGPU_FlushDataCache(mvd_in, len);
-    if (split_diag < 6) { split_diag++; log_printf("mvd: field unit fed in %d parts:%s", ncut + 1, diag); }
+    if (split_diag < 6) { split_diag++; if (ncut) log_printf("mvd: field unit fed in %d parts:%s", ncut + 1, diag); else log_printf("mvd: frame handed back, fed again from byte %lu:%s", (unsigned long)start, diag); }
     return r;
 }
 static Result mvd_process(u32 len, int* slot, bool* delivered) {
@@ -1044,10 +1056,20 @@ static Result mvd_process(u32 len, int* slot, bool* delivered) {
         }
         i = h;
     }
-    if (ncut) return mvd_process_split(len, cut, ncut, slot, delivered);
+    if (ncut) return mvd_process_split(len, cut, ncut, slot, delivered, 0);
     MVDSTD_ProcessNALUnitOut out;
     memset(&out, 0, sizeof(out));
     Result r = mvdstdProcessVideoFrame(mvd_in, len, 0, &out);
+    // v1.2.2: the same answer the interlaced fix handles, on a one-picture unit: "frame ready"
+    // with part (or all) of the unit not taken. The decoder wants its finished picture
+    // collected first. Until now the untaken picture was dropped here (it never came out, and
+    // its time was left in the queue). Collect the picture and feed the rest again.
+    // (Not on tapes known to have no hold-back: they already play perfectly, so leave them be.)
+    if (r == MVD_STATUS_FRAMEREADY && slot && out_delay != 0 && out.remaining_size > 0 && out.remaining_size <= len) {
+        units_refed++;
+        if (!slot_written(*slot)) mvd_render();
+        return mvd_process_split(len, NULL, 0, slot, delivered, len - out.remaining_size);
+    }
     if (r != MVD_STATUS_INCOMPLETEPROCESSING || out.remaining_size < 5 || out.remaining_size >= len) return r;
     if (unit_keep_n < len) {
         u8* k = realloc(unit_keep, len);
@@ -1888,12 +1910,12 @@ void player_update(void) {
         vs_loop_max = loop_max; vs_slow_loops = slow_loops;
         if (state == PLAYER_PLAYING && timed) {
             static const char* hd_names[] = { "direct", "HD probe", "HD shrink", "HD slideshow", "audio only" };
-            log_printf("video: decoded %.1f/s (%.1f/s fed), shown %.1f/s, %u skipped, decoder %.1f ms, %ux%u -> %ux%u (%s), %u repeats dropped, %u late + %u thinned frames not decoded, hold-back %u | %u came out late, ring full %u, field stops %u",
+            log_printf("video: decoded %.1f/s (%.1f/s fed), shown %.1f/s, %u skipped, decoder %.1f ms, %ux%u -> %ux%u (%s), %u repeats dropped, %u late + %u thinned frames not decoded, hold-back %u | %u came out late, ring full %u, field stops %u, refed %u, times dropped %u (queue %d)",
                        vs_dec_fps, mvd_calls / secs, vs_show_fps, (unsigned)vs_late, vs_mvd_ms, vw, vh, dec_w, dec_h, hd_names[hd],
                        (unsigned)frames_dup, (unsigned)frames_dropped_late, (unsigned)frames_thinned, out_delay == 0xFFFFFFFF ? 0u : (unsigned)out_delay,
-                       (unsigned)frames_out_late, (unsigned)ring_full_n, (unsigned)field_stops);
+                       (unsigned)frames_out_late, (unsigned)ring_full_n, (unsigned)field_stops, (unsigned)units_refed, (unsigned)dts_trimmed, dts_n);
             frames_dup = 0; frames_dropped_late = 0; frames_thinned = 0;
-            frames_out_late = 0; ring_full_n = 0; field_stops = 0;
+            frames_out_late = 0; ring_full_n = 0; field_stops = 0; units_refed = 0; dts_trimmed = 0;
             log_printf("audio: level rms %.0f peak %d - auto x%.1f, limiter allows x%.1f, applied x%.1f (volume x%.1f)",
                        vol_dbg_rms, vol_dbg_peak, vol_dbg_auto, vol_dbg_limit, vol_dbg_gain, vol_q8 / 256.0f);
             vs_resorted = frames_resorted - vs_resorted0;
