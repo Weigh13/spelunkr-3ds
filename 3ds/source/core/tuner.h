@@ -72,6 +72,15 @@ typedef struct {
     // NULL = write right away on the tuner thread.
     int       (*run_later)(void (*job)(void* arg), void* arg);
     volatile int* write_cancel;        // optional: set nonzero (app exiting) to cut a background index write short
+    // Optional: pictures bigger than this play, but archive.org is asked first for a smaller
+    // copy of the same tape (its own derivatives: .ia.mp4, _512kb.mp4...) that fits. 0 = only
+    // look when a tape is over max_width/max_height (then it would have played sound only).
+    uint16_t    soft_width, soft_height;
+    // Optional (backlog 15): lock(key, 1) before an index cache save and lock(key, 0) after it, where
+    // key is the tape's file name hash (fnv64 of its URL). Lets an app whose tunes overlap (PC/Switch:
+    // the old tune finishes in the background while the new one opens) keep two saves of the same
+    // tape from writing the same file at once. NULL = no lock (the 3DS: one writer thread already).
+    void      (*cache_lock)(uint64_t key, int on);
 } TunerConfig;
 
 // Plays `channel_id` from schedule time start_ms (0 = now) until stop().
