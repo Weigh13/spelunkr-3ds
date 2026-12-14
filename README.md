@@ -12,6 +12,12 @@ A fan-made, unofficial New 3DS app for **[spelunkr.tv](https://spelunkr.tv)**, c
 
 <p align="center"><img src="docs/feature-tour.png" alt="SPELUNKR for 3DS: the live guide, what's on now with captions, chat and reactions, the remote, the channel dial, bulletins, station breaks and favorites" width="100%"></p>
 
+## New in v1.2.2
+
+- **Status lights off:** Settings > WATCH > Status lights > Off turns off the power and Wi-Fi lights while you watch, for a dark room (the charging light stays on). They come back when you quit.
+- **Easier updates:** when an update is out, press **SELECT** to go straight to installing it. Once it's installed, SPELUNKR restarts into the new version by itself.
+- **Smoother video** on many tapes that used to stutter, and waking the 3DS from sleep tunes the channel back in once instead of twice.
+
 ## What's new in v1.2
 
 <p align="center"><img src="docs/whats-new-v1.2.png" alt="What's new in SPELUNKR for 3DS v1.2: favorites, a sharper picture, a TV remote for PC and Switch, reactions on the picture, reorganized settings and fixes" width="100%"></p>
@@ -23,7 +29,7 @@ A fan-made, unofficial New 3DS app for **[spelunkr.tv](https://spelunkr.tv)**, c
 - **Settings reorganized** into PICTURE, SOUND, WATCH and APP, with a description of each setting on the top screen.
 - **Fixes:** sound no longer drifts ahead of the picture on tapes with gaps in their audio, more memory for HD tapes, much less buffering with the TV remote on, channels that fail to tune try again by themselves, plus lots of smaller fixes.
 
-**Updating from v1.1:** Settings > APP > Updates.
+**Updating from v1.1 or later:** Settings > APP > Updates.
 
 **Out now:** [SPELUNKR for Switch](https://github.com/Weigh13/spelunkr-switch) and [SPELUNKR for PC](https://github.com/Weigh13/spelunkr-pc). Pair your 3DS as their remote in Settings > APP > TV remote.
 
@@ -35,7 +41,7 @@ A fan-made, unofficial New 3DS app for **[spelunkr.tv](https://spelunkr.tv)**, c
 - Remote with keypad, last channel and **Spelunk** (random channel), or an old-school rotary dial
 - Favorite shows and channels (with a bulletin when a favorite comes on), hidden channels, profiles and kid mode
 - Station breaks with bump cards and music, waiting music and TV static
-- Sleep timer, screen brightness, auto volume, optional VCR-style font
+- Sleep timer, screen brightness, status lights off, auto volume, optional VCR-style font
 - Captions, screenshots and in-app updates
 - Sharp 800-pixel top screen, and a TV remote for SPELUNKR on PC / Switch (new in v1.2)
 
@@ -48,7 +54,7 @@ You need a **New 3DS, New 3DS XL or New 2DS XL** with custom firmware and FBI.
 
 **Or download it:** get `spelunkr3ds.cia` from the [latest release](../../releases/latest) and install it with FBI.
 
-**Updating:** from v1.1 on, use **Settings > APP > Updates** inside the app. From v1.0, scan the code again (or install the new `.cia`) over the old version. Your settings are kept.
+**Updating:** from v1.1 on, use **Settings > APP > Updates** inside the app (from v1.2.2 on, the app then restarts into the new version by itself). From v1.0, scan the code again (or install the new `.cia`) over the old version. Your settings are kept.
 
 ## Controls
 D-pad or touch to browse the guide, **A** watch, **B** previous channel, **X** favorite / hide menu, **Y** pause, **L/R** tabs, **SELECT** settings, **circle pad** zoom, **L+R+Y** lock the controls, **C-stick** screenshot, **CC** on the remote tab for captions.
