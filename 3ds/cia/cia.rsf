@@ -171,7 +171,6 @@ AccessControlInfo:
    - APT:U
    - $hioFIO
    - $hostio0
-   - $hostio1
    - ac:u
    - am:net        # in-app updates: install the new .cia (AM_StartCiaInstall)
    - boss:U
@@ -190,6 +189,7 @@ AccessControlInfo:
    - ir:rst
    - ir:u
    - ir:USER
+   - mcu::HWC      # Settings > WATCH > Status lights (power + Wi-Fi lights off)
    - mic:u
    - mvd:STD
    - ndm:u
