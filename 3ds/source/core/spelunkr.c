@@ -255,6 +255,13 @@ static int apply_lineup(Spelunkr* s, char* text) {
     free(text);
     if (!r) return fail(s, "lineup: %s", engine_error(s->js));
     free(r);
+    {   // spelunkr stamped a newer engine number than the app was written for: say so once
+        // (the app reads it anyway - see noteEngine in glue.js)
+        static int told;
+        char* en = engine_call(s->js, "engineNote", "");
+        if (en && en[0] && !told) { log_printf("data: spelunkr.tv is on schedule engine %s (app written for 5) - reading it anyway", en); told = 1; }
+        free(en);
+    }
     char* lines = engine_call(s->js, "channelsLines", "");
     if (!lines) return fail(s, "lineup: %s", engine_error(s->js));
     s->nch = 0;
