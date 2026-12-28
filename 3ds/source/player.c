@@ -330,9 +330,24 @@ static void direct_main(void* arg) {
     if (!spk) { if (!src_quit) { set_message("Couldn't start the tuner."); state = PLAYER_ERROR; } goto done; }
     // Lineup (reused if fetched in the last 10 min). Right after waking, Wi-Fi
     // may not be back yet: keep trying instead of giving up.
-    for (int attempt = 0; spk_load_lineup(spk, 10 * 60 * 1000.0); attempt++) {
+    // A download that fails is Wi-Fi (or the server); a file that downloads but can't be
+    // read means spelunkr.tv changed its data. That one is not a Wi-Fi problem: say so
+    // (the old "Waiting for Wi-Fi..." also made the app show NO SIGNAL) and check again
+    // once a minute with a fresh download instead of re-reading the cached copy.
+    bool format_err = false;
+    for (int attempt = 0; format_err ? spk_refresh_lineup(spk) : spk_load_lineup(spk, 10 * 60 * 1000.0); attempt++) {
         if (src_quit) goto done;
-        if (attempt == 0) log_printf("tuner: lineup unavailable (%s) - waiting for Wi-Fi", spk_error(spk));
+        const char* le = spk_error(spk);
+        bool net = !le || strstr(le, "couldn't download") || strstr(le, "couldn't reach");
+        if (!net) {
+            if (!format_err) log_printf("tuner: spelunkr.tv's lineup downloaded but couldn't be read (%s) - not a Wi-Fi problem; checking again every minute", le);
+            format_err = true;
+            set_message("spelunkr.tv changed how its schedule is published, and this version can't read it yet. Check for an app update in Settings (SELECT).");
+            for (int i = 0; i < 600 && !src_quit; i++) svcSleepThread(100 * 1000000LL);   // 60 s
+            continue;
+        }
+        format_err = false;
+        if (attempt == 0) log_printf("tuner: lineup unavailable (%s) - waiting for Wi-Fi", le);
         set_message("Waiting for Wi-Fi...");
         for (int i = 0; i < 20 && !src_quit; i++) svcSleepThread(100 * 1000000LL);   // 2 s
         if (attempt % 5 == 4) {                       // still failing: start over with fresh connections
