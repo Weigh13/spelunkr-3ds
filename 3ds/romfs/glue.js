@@ -4,7 +4,16 @@
 // site) - no copy of spelunkr's scheduler ships with the app (their request).
 // C passes plain strings in and gets small JSON strings back.
 
+// The engine number spelunkr stamps on its files. The app was written against 5, but
+// a newer number alone is no reason to stop: spelunkr bumped lineup.json to 6 on
+// 2026-12-27 with every field the app reads unchanged, and the hard check took every
+// copy of the app off the air. Now the app reads what it understands, notes the newer
+// number for the log, and only fails if a field it needs is really missing.
 var MAX_ENGINE = 5;
+var newestEngine = 0;
+function noteEngine(n) { if (typeof n === 'number' && n > newestEngine) newestEngine = n; }
+function engineNote() { return newestEngine > MAX_ENGINE ? String(newestEngine) : ''; }
+function formatError(what) { return new Error('spelunkr.tv changed its data format (' + what + ')'); }
 var lineup = null;        // parsed lineup.json
 var timetable = null;     // parsed timetable.json (the index of day files)
 var staged = {};          // day-file path -> text (until loadChannel parses it)
@@ -15,11 +24,12 @@ var wantGuide = false;    // only the guide worker needs the (large) guide files
 
 function setLineup(text) {
   var data = JSON.parse(text);
-  if (!data.channels) throw new Error('lineup has no channels');
-  if (data.engine > MAX_ENGINE) throw new Error('Spelunkr updated its schedule engine (' + data.engine + '); this app supports ' + MAX_ENGINE);
+  if (!data || !Array.isArray(data.channels)) throw formatError('lineup has no channel list');
+  noteEngine(data.engine);
   data.channels = data.channels
-    .filter(function (c) { return c.dial != null && !c.debugOnly && !c.comingSoon; })
+    .filter(function (c) { return c && c.id && c.dial != null && !c.debugOnly && !c.comingSoon; })
     .sort(function (a, b) { return a.dial - b.dial; });
+  if (!data.channels.length) throw formatError('lineup has no channels the app can read');
   lineup = data;
   return JSON.stringify(data.channels.map(function (c) {
     return { id: c.id, dial: c.dial, name: c.name, color: c.color || '#2A3580', description: c.description || '' };
@@ -33,8 +43,9 @@ function channel(id) {
 
 function setTimetable(text) {
   var t = JSON.parse(text);
-  if (t.format !== 1) throw new Error('unsupported timetable format ' + t.format);
-  if (t.engine > MAX_ENGINE) throw new Error('Spelunkr updated its schedule engine (' + t.engine + '); this app supports ' + MAX_ENGINE);
+  if (t.format !== 1) throw formatError('timetable format ' + t.format);
+  if (!t.channels || typeof t.channels !== 'object') throw formatError('timetable has no channels');
+  noteEngine(t.engine);
   timetable = t;
   return true;
 }
@@ -84,7 +95,7 @@ function stage(path, text) {
   if (!validPath(path)) throw new Error('bad timetable path ' + path);
   if (/^timetable\/guide\//.test(path)) {
     var g = JSON.parse(text);
-    if (g.engine > MAX_ENGINE) throw new Error('unsupported schedule engine in ' + path);
+    noteEngine(g.engine);
     // spelunkr re-issues a day's guide during the day (new content hash, same day). Drop any
     // other file for this day first: sorting by name compared the random hashes, so a new
     // version could be the one thrown away, leaving the guide on an out-of-date schedule.
@@ -103,7 +114,7 @@ function loadChannel(id) {
   var rows = [], seen = {};
   Object.keys(staged).forEach(function (path) {
     var d = JSON.parse(staged[path]);
-    if (d.engine > MAX_ENGINE) throw new Error('unsupported schedule engine in ' + path);
+    noteEngine(d.engine);
     if (d.channel && d.channel !== id) return;
     (d.rows || []).forEach(function (r) { if (!seen[r.key + '@' + r.startMs]) { seen[r.key + '@' + r.startMs] = 1; rows.push(r); } });
   });
